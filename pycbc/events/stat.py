@@ -1060,6 +1060,16 @@ class ExpFitStatistic(PhaseTDStatistic):
             self.kde_by_tid = {}
             for kname in self.kde_names:
                 self.assign_kdes(kname)
+            kde_log_min = self.kwargs.get("kde_log_min", None)
+            kde_log_max = self.kwargs.get("kde_log_max", None)
+            self.kde_log_min = None if kde_log_min is None else float(kde_log_min)
+            self.kde_log_max = None if kde_log_max is None else float(kde_log_max)
+            if (
+                self.kde_log_min is not None
+                and self.kde_log_max is not None
+                and self.kde_log_max < self.kde_log_min
+            ):
+                raise ValueError("kde_log_max must be >= kde_log_min")
 
         if self.kwargs.get("network_l2_newsnr", False):
             # Euclidean L2 network NewSNR parameters for multi-detector coincs
@@ -1518,7 +1528,13 @@ class ExpFitStatistic(PhaseTDStatistic):
     def kde_ratio(self):
         """
         Calculate the weighting factor according to the ratio of the
-        signal and template KDE lookup tables
+        signal and template KDE lookup tables.
+
+        Returns
+        -------
+        numpy.ndarray
+            Log ratio of signal to template KDE values, optionally clipped to
+            ``[kde_log_min, kde_log_max]`` when configured.
         """
         tiny = numpy.finfo(float).tiny
         signal_kde = numpy.maximum(
@@ -1528,7 +1544,10 @@ class ExpFitStatistic(PhaseTDStatistic):
             self.kde_by_tid["template_kdevals"][self.curr_tnum], tiny
         )
 
-        return numpy.log(signal_kde / template_kde)
+        log_ratio = numpy.log(signal_kde / template_kde)
+        if self.kde_log_min is not None or self.kde_log_max is not None:
+            log_ratio = numpy.clip(log_ratio, self.kde_log_min, self.kde_log_max)
+        return log_ratio
 
     def lognoiserate(self, trigs):
         """

@@ -368,6 +368,38 @@ class ExpFitFeaturesTest(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(ratios)))
             self.assertGreater(float(ratios[1]), float(ratios[0]))
 
+            clipped_stat = ExpFitStatistic(
+                "snr",
+                files=[h1_fit, l1_fit, sig_kde, tmp_kde],
+                ifos=["H1", "L1"],
+                phasetd=False,
+                sensitive_volume=False,
+                normalize_fit_rate=False,
+                kde=True,
+                dq=False,
+                chirp_mass=False,
+                kde_log_min=-1.5,
+                kde_log_max=1.5,
+            )
+            clipped_stat.curr_tnum = np.array([0, 1])
+            clipped = clipped_stat.kde_ratio()
+            np.testing.assert_allclose(clipped, np.clip(ratios, -1.5, 1.5))
+
+            with self.assertRaises(ValueError):
+                ExpFitStatistic(
+                    "snr",
+                    files=[h1_fit, l1_fit, sig_kde, tmp_kde],
+                    ifos=["H1", "L1"],
+                    phasetd=False,
+                    sensitive_volume=False,
+                    normalize_fit_rate=False,
+                    kde=True,
+                    dq=False,
+                    chirp_mass=False,
+                    kde_log_min=2.0,
+                    kde_log_max=-2.0,
+                )
+
 
 # create and populate unittest's test suite
 suite = unittest.TestSuite()
