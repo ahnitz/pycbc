@@ -678,6 +678,155 @@ class TestMatchedFilterRatio(unittest.TestCase):
             self.assertTrue(np.all(trigs_unclip_v["H1"]["chisq"][hi_unclip] > 0.0))
             bank.close_filehandler()
 
+    @unittest.skipUnless(HAS_MATCHEDFILTER, "matchedfilter is not installed")
+    def test_unclipped_vetoes_with_nontrivial_inner_stage(self):
+        sample_rate = 2048.0
+        seg_len = 64.0
+        n_samples = round(sample_rate * seg_len)
+        t_inj = 32.5
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_path = os.path.join(tmpdir, "bank_2lvl.hdf")
+            htilde, delta_f, flen, f_low = _make_synthetic_fir_bank(
+                bank_path, num_levels=2, sample_rate=sample_rate, seg_len=seg_len
+            )
+            # Replace trivial level-2 unit impulse with a non-trivial multi-tap FIR
+            with h5py.File(bank_path, "r+") as f:
+                g2 = f["fir_data/level_2/0"]
+                taps2 = np.zeros((1, 65), dtype=np.float32)
+                taps2[0, 28:37] = np.hanning(9).astype(np.float32)
+                taps2[0] /= np.sum(taps2[0])
+                del g2["taps"]
+                g2.create_dataset("taps", data=taps2)
+                g2["actual_tap_count"][:] = 65
+
+            bank = RatioFilterBank(
+                bank_path,
+                filter_length=flen,
+                delta_f=delta_f,
+                dtype=np.complex64,
+                low_frequency_cutoff=f_low,
+            )
+            psd = pycbc.psd.aLIGOZeroDetHighPower(flen, delta_f, f_low)
+            psd_arr = (psd.numpy() * (pycbc.DYN_RANGE_FAC**2)).astype(np.float32)
+            psd_arr[psd_arr == 0] = np.float32(1e-6 * np.max(psd_arr))
+            psd = pycbc.types.FrequencySeries(psd_arr, delta_f=delta_f)
+            sig_norm = sigma(
+                htilde,
+                psd=psd,
+                low_frequency_cutoff=f_low,
+                high_frequency_cutoff=900.0,
+            )
+            df_t = np.fft.rfftfreq(n_samples, d=1.0 / sample_rate)
+            sig_fd = (
+                20.0 / sig_norm * htilde.numpy() * np.exp(-2j * np.pi * df_t * t_inj)
+            )
+            rng = np.random.default_rng(7)
+            noise_fd = (rng.normal(size=flen) + 1j * rng.normal(size=flen)) * np.sqrt(
+                psd_arr / (4.0 * delta_f)
+            )
+            noise_fd[0] = 0.0
+            noise_fd[-1] = 0.0
+            st_sig = pycbc.types.FrequencySeries(
+                (noise_fd + sig_fd).astype(np.complex64),
+                delta_f=delta_f,
+                epoch=1000.0,
+            )
+            st_sig.psd = psd
+            st_sig.analyze = slice(4096, n_samples - 4096)
+            st_sig.cumulative_index = 4096
+
+            chain = SignalConsistencyChain(
+                SingleDetPowerChisq(num_bins=8, snr_threshold=4.5),
+                SingleDetAutoChisq(stride=1, num_points=5, twophase=True),
+                SingleDetSGChisq(
+                    bank=bank,
+                    num_bins="8",
+                    snr_threshold=4.5,
+                    chisq_locations=["mtotal>0:20-30"],
+                ),
+                steps=["power", "auto", "sg"],
+            )
+            # With huge delta, clipping is negligible so unclipped=True must match False
+            trigs_clip, _ = MatchedFilterRatioControl(
+                bank,
+                {"H1": [st_sig]},
+                snr_threshold=6.0,
+                high_frequency_cutoff=900.0,
+                cluster_window=1.0,
+                td_prefilter="hyperbolic",
+                td_prefilter_delta=1000.0,
+                unclipped_vetoes=False,
+            ).run_top(int(bank.top_indices[0]), veto_callback=chain.values)
+            trigs_unclip, _ = MatchedFilterRatioControl(
+                bank,
+                {"H1": [st_sig]},
+                snr_threshold=6.0,
+                high_frequency_cutoff=900.0,
+                cluster_window=1.0,
+                td_prefilter="hyperbolic",
+                td_prefilter_delta=1000.0,
+                unclipped_vetoes=True,
+            ).run_top(int(bank.top_indices[0]), veto_callback=chain.values)
+
+            i_c = int(np.argmax(np.abs(trigs_clip["H1"]["snr"])))
+            i_u = int(np.argmax(np.abs(trigs_unclip["H1"]["snr"])))
+            for col in ("chisq", "cont_chisq", "sg_chisq"):
+                np.testing.assert_allclose(
+                    float(trigs_unclip["H1"][col][i_u]),
+                    float(trigs_clip["H1"][col][i_c]),
+                    rtol=1e-4,
+                )
+
+            # And on a 120-sigma TD blip, unclipped vetoes still reject better
+            band = (df_t >= f_low) & (df_t < 900.0) & (psd_arr > 0)
+            td_norm = np.sqrt(np.sum(band) * delta_f)
+            dt_blip = np.arange(n_samples) / sample_rate - 16.0
+            blip_ts = (
+                120.0
+                * td_norm
+                * np.exp(-0.5 * (dt_blip / 0.01) ** 2)
+                * np.cos(2.0 * np.pi * 80.0 * dt_blip)
+            )
+            blip_fd = TimeSeries(
+                blip_ts, delta_t=1.0 / sample_rate
+            ).to_frequencyseries().numpy() * np.sqrt(psd_arr)
+            st_blip = pycbc.types.FrequencySeries(
+                (noise_fd + sig_fd + blip_fd).astype(np.complex64),
+                delta_f=delta_f,
+                epoch=1000.0,
+            )
+            st_blip.psd = psd
+            st_blip.analyze = slice(4096, n_samples - 4096)
+            st_blip.cumulative_index = 4096
+            b_clip, _ = MatchedFilterRatioControl(
+                bank,
+                {"H1": [st_blip]},
+                snr_threshold=4.8,
+                high_frequency_cutoff=900.0,
+                cluster_window=1.0,
+                td_prefilter="hyperbolic",
+                td_prefilter_delta=8.0,
+                unclipped_vetoes=False,
+            ).run_top(int(bank.top_indices[0]), veto_callback=chain.values)
+            b_unclip, _ = MatchedFilterRatioControl(
+                bank,
+                {"H1": [st_blip]},
+                snr_threshold=4.8,
+                high_frequency_cutoff=900.0,
+                cluster_window=1.0,
+                td_prefilter="hyperbolic",
+                td_prefilter_delta=8.0,
+                unclipped_vetoes=True,
+            ).run_top(int(bank.top_indices[0]), veto_callback=chain.values)
+            m_c = b_clip["H1"]["time_index"] / sample_rate < 24.0
+            m_u = b_unclip["H1"]["time_index"] / sample_rate < 24.0
+            self.assertGreater(
+                float(np.max(b_unclip["H1"]["chisq"][m_u])),
+                float(np.max(b_clip["H1"]["chisq"][m_c])),
+            )
+            bank.close_filehandler()
+
 
 if __name__ == "__main__":
     unittest.main()

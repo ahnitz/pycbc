@@ -633,6 +633,7 @@ class MatchedFilterRatioControl:
         self._fine_correlations = {}
         self._ref_blocks = {}
         self._unclipped_series = {}
+        self._ancestor_banks = {}
         self._batch = None
 
         # Normalize each segment's root C2R IFFT output to unit-variance SNR
@@ -692,14 +693,61 @@ class MatchedFilterRatioControl:
             self._unclipped_series[key] = ref_snr
         return ref_snr
 
+    def _unclipped_parent_block(self, ifo, cid, stilde, tstart, length):
+        """Return the unclipped parent SNR slice ``[tstart : tstart + length]``
+        for leaf group ``cid``, applying any intermediate ``Inner`` FIR stages.
+        """
+        ref_root = self._unclipped_root_series(ifo, stilde)
+        _, _, ancestors = self._groups[cid]
+        if not ancestors:
+            return ref_root[tstart : tstart + length]
+
+        # Lazily construct one TimeDomainFilterBank per ancestor FIR stage for cid
+        stages = self._ancestor_banks.get(cid)
+        if stages is None:
+            stages = [
+                (
+                    _mf_td.TimeDomainFilterBank(
+                        np.ascontiguousarray(
+                            taps[:cnt],
+                            dtype=(
+                                np.complex64 if np.iscomplexobj(taps) else np.float32
+                            ),
+                        )[None, :],
+                        np.array([cnt], dtype=np.int64),
+                        engine="corr",
+                    ),
+                    int(cnt),
+                    bool(np.iscomplexobj(taps)),
+                )
+                for taps, cnt in ancestors
+            ]
+            self._ancestor_banks[cid] = stages
+
+        # Correlate only the local slice padded by the cumulative ancestor tap reach
+        pad = sum(cnt for _, cnt, _ in stages)
+        lo = max(0, tstart - pad)
+        hi = min(len(ref_root), tstart + length + pad)
+        cur = ref_root[lo:hi]
+        w0 = tstart - lo
+        w1 = w0 + length
+        for idx, (bank, _, is_cplx) in enumerate(stages):
+            rem_pad = sum(cnt for _, cnt, _ in stages[idx + 1 :])
+            win = [(max(0, w0 - rem_pad), min(len(cur), w1 + rem_pad))]
+            out = bank.correlate_series(cur, windows=win, template_index=0)
+            cur = (
+                out.real.astype(np.float32)
+                if (np.isrealobj(cur) and not is_cplx)
+                else out
+            )
+        return cur[w0:w1]
+
     def fine_correlation(self, j, reach=0):
         """Return ``(corr, index)`` for trigger ``j`` in the current batch over
         one leaf FFT block around the trigger, re-centering if ``reach`` extends
         into the FIR wrap-around region.
         """
         ifo, leaf_bank, cid, local_idxs, t_idxs, tstarts, ref_snr, stilde = self._batch
-        if self._use_unclipped_vetoes:
-            ref_snr = self._unclipped_root_series(ifo, stilde)
         i = int(local_idxs[j])
         t = int(t_idxs[j])
         tstart = int(tstarts[j])
@@ -717,9 +765,12 @@ class MatchedFilterRatioControl:
         if key not in self._fine_correlations:
             block_key = (ifo, cid, tstart, n)
             if block_key not in self._ref_blocks:
-                self._ref_blocks[block_key] = np.fft.fft(
-                    ref_snr[tstart : tstart + n]
-                ).astype(np.complex64)
+                ref_block = (
+                    self._unclipped_parent_block(ifo, cid, stilde, tstart, n)
+                    if self._use_unclipped_vetoes
+                    else ref_snr[tstart : tstart + n]
+                )
+                self._ref_blocks[block_key] = np.fft.fft(ref_block).astype(np.complex64)
             corr = FrequencySeries(
                 leaf_bank.get_filter_f(i) * self._ref_blocks[block_key] / n,
                 delta_f=self.sample_rate / n,
