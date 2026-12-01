@@ -827,6 +827,94 @@ class TestMatchedFilterRatio(unittest.TestCase):
             )
             bank.close_filehandler()
 
+    @unittest.skipUnless(HAS_MATCHEDFILTER, "matchedfilter is not installed")
+    def test_segment_edge_shift_clipping(self):
+        sample_rate = 2048.0
+        seg_len = 64.0
+        n_samples = round(sample_rate * seg_len)
+        analyze = slice(4096, n_samples - 4096)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_path = os.path.join(tmpdir, "bank.hdf")
+            htilde, delta_f, flen, f_low = _make_synthetic_fir_bank(
+                bank_path, num_levels=2, sample_rate=sample_rate, seg_len=seg_len
+            )
+            bank = RatioFilterBank(
+                bank_path,
+                filter_length=flen,
+                delta_f=delta_f,
+                dtype=np.complex64,
+                low_frequency_cutoff=f_low,
+            )
+            psd = (
+                pycbc.psd.aLIGOZeroDetHighPower(flen, delta_f, f_low)
+                * (pycbc.DYN_RANGE_FAC**2)
+            ).astype(np.float32)
+            sig_unit = htilde / float(
+                sigma(htilde, psd=psd, low_frequency_cutoff=f_low)
+            )
+            freqs = np.arange(flen) * delta_f
+
+            def _make_seg(times_and_snrs, seed):
+                rng = np.random.default_rng(seed)
+                noise_fd = TimeSeries(
+                    rng.standard_normal(n_samples).astype(np.float32),
+                    delta_t=1.0 / sample_rate,
+                ).to_frequencyseries()
+                w_fd = noise_fd.numpy() / np.sqrt(n_samples * sample_rate / 2.0)
+                signal_sum = np.zeros(flen, dtype=np.complex64)
+                for t_inj, snr_inj in times_and_snrs:
+                    phase = np.exp(-2j * np.pi * freqs * t_inj).astype(np.complex64)
+                    signal_sum = signal_sum + snr_inj * sig_unit.numpy() * phase
+                stilde = FrequencySeries(
+                    (w_fd * np.sqrt(np.maximum(psd.numpy(), 0.0)) + signal_sum).astype(
+                        np.complex64
+                    ),
+                    delta_f=delta_f,
+                    epoch=1000.0,
+                )
+                stilde[0] = 0.0
+                stilde[len(stilde) - 1] = 0.0
+                stilde.psd = psd
+                stilde.analyze = analyze
+                stilde.cumulative_index = analyze.start
+                return stilde
+
+            # Edge signal 2 samples before analyze.start: shifted peak falls inside
+            # analyze (>= 4096) while physical time falls in pad region (< 4096).
+            t_edge = (analyze.start - 2) / sample_rate
+            t_valid = 32.5
+
+            ctrl_edge_only = MatchedFilterRatioControl(
+                bank,
+                {"H1": [_make_seg([(t_edge, 15.0)], 11)], "L1": [_make_seg([], 12)]},
+                snr_threshold=6.0,
+                high_frequency_cutoff=sample_rate * 0.45,
+                cluster_window=1.0,
+            )
+            trigs_edge, fup_edge = ctrl_edge_only.run()
+            self.assertEqual(len(trigs_edge["H1"].get("snr", ())), 0)
+            self.assertEqual(fup_edge["L1"], 0)
+
+            ctrl_mixed = MatchedFilterRatioControl(
+                bank,
+                {"H1": [_make_seg([(t_edge, 15.0), (t_valid, 15.0)], 13)]},
+                snr_threshold=6.0,
+                high_frequency_cutoff=sample_rate * 0.45,
+                cluster_window=1.0,
+            )
+            trigs_mixed, _ = ctrl_mixed.run()
+            h1 = trigs_mixed["H1"]
+            self.assertGreater(len(h1["time_index"]), 0)
+            self.assertTrue(np.all(h1["time_index"] >= analyze.start))
+            self.assertTrue(np.all(h1["time_index"] < analyze.stop))
+            self.assertAlmostEqual(
+                h1["time_index"][int(np.argmax(np.abs(h1["snr"])))] / sample_rate,
+                t_valid,
+                delta=0.01,
+            )
+            bank.close_filehandler()
+
 
 if __name__ == "__main__":
     unittest.main()

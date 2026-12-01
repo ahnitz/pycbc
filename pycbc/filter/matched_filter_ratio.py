@@ -808,6 +808,20 @@ class MatchedFilterRatioControl:
         phys_t = t_idxs - (shifts[ids_local] if shifts is not None else 0)
         gids = fine_indices[ids_local]
 
+        # Drop shifted triggers whose physical time is outside the valid analysis slice
+        if getattr(stilde, "analyze", None) is not None:
+            valid = (phys_t >= stilde.analyze.start) & (phys_t < stilde.analyze.stop)
+            if not np.all(valid):
+                ids_local = ids_local[valid]
+                t_idxs = t_idxs[valid]
+                snrs = snrs[valid]
+                if tstarts is not None:
+                    tstarts = tstarts[valid]
+                phys_t = phys_t[valid]
+                gids = gids[valid]
+                if len(ids_local) == 0:
+                    return ids_local, t_idxs
+
         # Thin primary triggers per leaf group within +/- cluster_window if configured
         if (
             not is_followup
