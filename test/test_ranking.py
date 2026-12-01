@@ -93,3 +93,42 @@ def test_newsnr_sgveto_autochisq_and_stat_keyword_forwarding():
     assert vals[0] < 7.0
     assert np.isclose(vals[1], 30.0)
     assert np.isclose(vals[2], 15.0)
+
+
+def test_newsnr_sgveto_autochisq_psdvar_scaled():
+    """Verify combined autochisq + psdvar scaling, floor, and Stat wiring."""
+    # Scalar input preserves scalar type and ignores psd_var_val < floor
+    scalar_low = ranking.newsnr_sgveto_autochisq_psdvar_scaled(10.0, 1.0, 2.0, 1.0, 0.4)
+    assert np.isscalar(scalar_low)
+    assert np.isclose(scalar_low, 10.0)
+
+    # Values above min_expected_psdvar downweight continuously by psd_var_val**scaling
+    expected_scaled = 10.0 / (2.0**0.33)
+    scalar_high = ranking.newsnr_sgveto_autochisq_psdvar_scaled(
+        10.0, 1.0, 2.0, 1.0, 2.0
+    )
+    assert np.isclose(scalar_high, expected_scaled)
+
+    # Verify Stat forwarding of psdvar_scaling and min_expected_psdvar
+    trigs = {
+        "snr": np.array([12.0, 20.0, 15.0], dtype=np.float32),
+        "chisq": np.array([16.0, 16.0, 16.0], dtype=np.float32),
+        "chisq_dof": np.array([9, 9, 9], dtype=np.int32),
+        "sg_chisq": np.array([2.0, 2.0, 2.0], dtype=np.float32),
+        "cont_chisq": np.array([40.0, 40.0, 40.0], dtype=np.float32),
+        "cont_chisq_dof": np.array([40, 40, 40], dtype=np.int32),
+        "psd_var_val": np.array([0.5, 4.0, np.nan], dtype=np.float32),
+    }
+    stat_obj = stat.Stat(
+        "newsnr_sgveto_autochisq_psdvar_scaled",
+        sngl_ranking_autochisq_thresh="1.8",
+        sngl_ranking_psdvar_scaling="0.5",
+        sngl_ranking_min_expected_psdvar="0.7",
+    )
+    vals = stat_obj.get_sngl_ranking(trigs)
+    assert np.isclose(vals[0], 12.0)
+    assert np.isclose(vals[1], 10.0)
+    assert np.isclose(vals[2], 15.0)
+    assert (
+        "psd_var_val" in ranking.reqd_datasets["newsnr_sgveto_autochisq_psdvar_scaled"]
+    )

@@ -188,6 +188,64 @@ def newsnr_sgveto_autochisq(
     return nsnr[0]
 
 
+def newsnr_sgveto_autochisq_psdvar_scaled(
+    snr,
+    brchisq,
+    sgchisq,
+    autochisq,
+    psd_var_val,
+    psdvar_scaling=0.33,
+    min_expected_psdvar=0.65,
+    **kwargs,
+):
+    """Calculate newsnr re-weighted by sg-chisq, auto-chisq, and PSD variation.
+
+    Parameters
+    ----------
+    snr : float or array_like
+        Matched-filter signal-to-noise ratio.
+    brchisq : float or array_like
+        Reduced broad-band chi-squared statistic.
+    sgchisq : float or array_like
+        Sine-Gaussian chi-squared statistic.
+    autochisq : float or array_like
+        Reduced autocorrelation chi-squared statistic.
+    psd_var_val : float or array_like
+        Local PSD variation factor evaluated at each trigger time.
+    psdvar_scaling : float, optional
+        Power-law exponent applied to ``psd_var_val`` when downweighting
+        non-stationary periods. Default is ``0.33``.
+    min_expected_psdvar : float, optional
+        Minimum expected ``psd_var_val``; values below this floor (or
+        non-finite values) are reset to ``1.0`` to avoid boosting triggers
+        near gated segments. Default is ``0.65``.
+    **kwargs
+        Additional keyword arguments forwarded to
+        :func:`newsnr_sgveto_autochisq`.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        Re-weighted SNR matching the scalar or array shape of ``snr``.
+    """
+    # Compute base SNR re-weighted by broad, sine-Gaussian, and auto-chisq
+    nsnr = np.array(
+        newsnr_sgveto_autochisq(snr, brchisq, sgchisq, autochisq, **kwargs),
+        ndmin=1,
+        dtype=np.float64,
+    )
+
+    # Reset low or non-finite PSD variation values to 1.0 and apply scaling
+    psd_var = np.array(psd_var_val, ndmin=1, copy=True, dtype=np.float64)
+    valid = np.isfinite(psd_var) & (psd_var >= min_expected_psdvar)
+    psd_var = np.where(valid, psd_var, 1.0)
+    nsnr = nsnr / (psd_var**psdvar_scaling)
+
+    if hasattr(snr, "__len__"):
+        return nsnr
+    return nsnr[0]
+
+
 def newsnr_sgveto_psdvar(
     snr, brchisq, sgchisq, psd_var_val, min_expected_psdvar=0.65, **kwargs
 ):
@@ -457,6 +515,17 @@ def get_newsnr_sgveto_psdvar_scaled_threshold(trigs, **kwargs):
     return np.array(nsnr_sg_psdt, ndmin=1, dtype=np.float32)
 
 
+def _reduced_chisq_and_autochisq(trigs):
+    """Extract reduced broad-band and auto-chisq arrays from triggers."""
+    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
+    red_brchisq = trigs["chisq"][:] / dof
+    auto_dof = trigs["cont_chisq_dof"][:]
+    red_autochisq = np.where(
+        auto_dof > 0, trigs["cont_chisq"][:] / np.maximum(auto_dof, 1), 1.0
+    )
+    return red_brchisq, red_autochisq
+
+
 def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     """Calculate newsnr re-weighted by sine-Gaussian and auto-chisq vetoes.
 
@@ -472,12 +541,7 @@ def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     numpy.ndarray
         Array of re-weighted SNR values.
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
-    red_brchisq = trigs["chisq"][:] / dof
-    auto_dof = trigs["cont_chisq_dof"][:]
-    red_autochisq = np.where(
-        auto_dof > 0, trigs["cont_chisq"][:] / np.maximum(auto_dof, 1), 1.0
-    )
+    red_brchisq, red_autochisq = _reduced_chisq_and_autochisq(trigs)
     nsnr_sga = newsnr_sgveto_autochisq(
         trigs["snr"][:],
         red_brchisq,
@@ -488,12 +552,40 @@ def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     return np.array(nsnr_sga, ndmin=1, dtype=np.float32)
 
 
+def get_newsnr_sgveto_autochisq_psdvar_scaled(trigs, **kwargs):
+    """Calculate newsnr re-weighted by sg-chisq, auto-chisq, and PSD variation.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays, including ``'snr'``,
+        ``'chisq'``, ``'chisq_dof'``, ``'sg_chisq'``, ``'cont_chisq'``,
+        ``'cont_chisq_dof'``, and ``'psd_var_val'``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    red_brchisq, red_autochisq = _reduced_chisq_and_autochisq(trigs)
+    nsnr_sga_psd = newsnr_sgveto_autochisq_psdvar_scaled(
+        trigs["snr"][:],
+        red_brchisq,
+        trigs["sg_chisq"][:],
+        red_autochisq,
+        trigs["psd_var_val"][:],
+        **kwargs,
+    )
+    return np.array(nsnr_sga_psd, ndmin=1, dtype=np.float32)
+
+
 sngls_ranking_function_dict = {
     "snr": get_snr,
     "newsnr": get_newsnr,
     "new_snr": get_newsnr,
     "newsnr_sgveto": get_newsnr_sgveto,
     "newsnr_sgveto_autochisq": get_newsnr_sgveto_autochisq,
+    "newsnr_sgveto_autochisq_psdvar_scaled": get_newsnr_sgveto_autochisq_psdvar_scaled,
     "newsnr_sgveto_psdvar": get_newsnr_sgveto_psdvar,
     "newsnr_sgveto_psdvar_threshold": get_newsnr_sgveto_psdvar_threshold,
     "newsnr_sgveto_psdvar_scaled": get_newsnr_sgveto_psdvar_scaled,
@@ -510,6 +602,9 @@ reqd_datasets["newsnr_sgveto_autochisq"] = reqd_datasets["newsnr_sgveto"] + [
     "cont_chisq",
     "cont_chisq_dof",
 ]
+reqd_datasets["newsnr_sgveto_autochisq_psdvar_scaled"] = reqd_datasets[
+    "newsnr_sgveto_autochisq"
+] + ["psd_var_val"]
 reqd_datasets["newsnr_sgveto_psdvar"] = reqd_datasets["newsnr_sgveto"] + ["psd_var_val"]
 reqd_datasets["newsnr_sgveto_psdvar_threshold"] = reqd_datasets["newsnr_sgveto_psdvar"]
 reqd_datasets["newsnr_sgveto_psdvar_scaled"] = reqd_datasets["newsnr_sgveto_psdvar"]
