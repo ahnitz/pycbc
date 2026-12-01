@@ -115,6 +115,10 @@ class MatchedFilterRatioControl:
         evaluate signal-consistency vetoes on the unclipped overwhitened strain
         ``st / st.psd`` while keeping matched-filter SNR thresholding on the
         prefiltered strain (default: False).
+    followup_only_ifos : sequence of str, optional
+        Optional detector names that skip primary trigger generation and are
+        filtered only in follow-up windows around primary triggers from other
+        detectors (default: None, running primary search on all detectors).
     """
 
     def __init__(
@@ -136,11 +140,22 @@ class MatchedFilterRatioControl:
         td_prefilter=None,
         td_prefilter_delta=None,
         unclipped_vetoes=False,
+        followup_only_ifos=None,
     ):
         self.bank = bank
         self.segments = segments
         self.instruments = list(segments.keys())
         self.seg_ifos = [ifo for ifo in self.instruments if len(segments[ifo]) > 0]
+        self.followup_only_ifos = (
+            set(followup_only_ifos) if followup_only_ifos is not None else set()
+        )
+        self.primary_ifos = [
+            ifo for ifo in self.seg_ifos if ifo not in self.followup_only_ifos
+        ]
+        self._seg_index = {
+            ifo: {id(st): idx for idx, st in enumerate(segments[ifo])}
+            for ifo in self.seg_ifos
+        }
         self.threshold = float(snr_threshold)
         self.delta_f = float(bank.delta_f)
         self.sample_rate = (
@@ -173,7 +188,7 @@ class MatchedFilterRatioControl:
         self.veto_callback = None
         self.detector_time = sum(
             (st.analyze.stop - st.analyze.start) / self.sample_rate
-            for ifo in self.seg_ifos
+            for ifo in self.primary_ifos
             for st in self.segments[ifo]
         )
         self._last_template_count = 0
@@ -416,6 +431,14 @@ class MatchedFilterRatioControl:
             "unclipped overwhitened strain while filtering SNR on the FD/TD "
             "prefiltered strain (default: False).",
         )
+        group.add_argument(
+            "--followup-only-ifos",
+            nargs="+",
+            default=None,
+            help="Optional detector names (e.g., V1) that skip primary trigger "
+            "generation and are filtered only in secondary follow-up windows "
+            "around primary triggers from other detectors (default: None).",
+        )
         return group
 
     @classmethod
@@ -439,6 +462,7 @@ class MatchedFilterRatioControl:
             td_prefilter=args.td_whitened_prefilter,
             td_prefilter_delta=args.td_whitened_prefilter_delta,
             unclipped_vetoes=args.unclipped_vetoes,
+            followup_only_ifos=args.followup_only_ifos,
         )
 
     def run(self, veto_callback=None, top_indices=None, start_time=None):
@@ -467,7 +491,7 @@ class MatchedFilterRatioControl:
         """
         triggers = {ifo: collections.defaultdict(list) for ifo in self.instruments}
         has_followup = dict.fromkeys(self.instruments, 0)
-        if not self.seg_ifos:
+        if not self.primary_ifos:
             return triggers, has_followup
 
         if top_indices is None:
@@ -581,6 +605,9 @@ class MatchedFilterRatioControl:
         }
         self._followup = dict.fromkeys(self.instruments, 0)
 
+        if not self.primary_ifos:
+            return {ifo: {} for ifo in self.instruments}, self._followup
+
         # Build the Inner/Leaf filter tree below this top-level reference template
         children, self._groups = self.bank.build_children(int(top_idx))
         self._last_template_count = sum(
@@ -591,7 +618,7 @@ class MatchedFilterRatioControl:
 
         # Decompress and band-limit the top-level reference waveform
         self.top_template = self.bank.get_coarse_template(int(top_idx))
-        first_seg = self.segments[self.seg_ifos[0]][0]
+        first_seg = self.segments[self.primary_ifos[0]][0]
         n_series = (len(first_seg) - 1) * 2
         kmin, kmax = get_cutoff_indices(
             self.top_template.f_lower,
@@ -632,7 +659,7 @@ class MatchedFilterRatioControl:
 
         self._fine_correlations = {}
         self._ref_blocks = {}
-        self._unclipped_series = {}
+        self._root_series_cache = {}
         self._ancestor_banks = {}
         self._batch = None
 
@@ -652,7 +679,7 @@ class MatchedFilterRatioControl:
                 ),
                 tags=list(segs),
             )
-            for ifo in self.seg_ifos
+            for ifo in self.primary_ifos
             for segs in (self.segments[ifo],)
         }
         self.search.run(inputs, on_peaks=self._on_peaks)
@@ -667,10 +694,10 @@ class MatchedFilterRatioControl:
         }
         return collapsed, self._followup
 
-    def _unclipped_root_series(self, ifo, stilde):
-        """Return lazily cached root SNR series evaluated on unclipped strain."""
-        key = (ifo, id(stilde))
-        ref_snr = self._unclipped_series.get(key)
+    def _root_series(self, ifo, stilde, unclipped=False):
+        """Return lazily cached root SNR series for ``(ifo, stilde, unclipped)``."""
+        key = (ifo, id(stilde), bool(unclipped))
+        ref_snr = self._root_series_cache.get(key)
         if ref_snr is None:
             k0, k1 = self.root.band
             n_root = 2 * (len(stilde) - 1)
@@ -683,21 +710,23 @@ class MatchedFilterRatioControl:
                     * self.decimation
                 )
             )
+            if unclipped:
+                ow = stilde.overwhitened.numpy()
+            else:
+                ow = self.overwhitened[ifo][self._seg_index[ifo][id(stilde)]].numpy()
             prod = np.zeros(len(stilde), dtype=np.complex128)
-            prod[k0:k1] = (
-                np.conj(self.root.spectrum[k0:k1]) * stilde.overwhitened.numpy()[k0:k1]
-            )
+            prod[k0:k1] = np.conj(self.root.spectrum[k0:k1]) * ow[k0:k1]
             ref_snr = (np.fft.irfft(prod, n=n_root) * (scale * n_root)).astype(
                 np.float32
             )
-            self._unclipped_series[key] = ref_snr
+            self._root_series_cache[key] = ref_snr
         return ref_snr
 
-    def _unclipped_parent_block(self, ifo, cid, stilde, tstart, length):
-        """Return the unclipped parent SNR slice ``[tstart : tstart + length]``
-        for leaf group ``cid``, applying any intermediate ``Inner`` FIR stages.
+    def _parent_block(self, ifo, cid, stilde, tstart, length, unclipped=False):
+        """Return parent SNR slice ``[tstart : tstart + length]`` for leaf group
+        ``cid``, applying any intermediate ``Inner`` FIR stages.
         """
-        ref_root = self._unclipped_root_series(ifo, stilde)
+        ref_root = self._root_series(ifo, stilde, unclipped=unclipped)
         _, _, ancestors = self._groups[cid]
         if not ancestors:
             return ref_root[tstart : tstart + length]
@@ -753,22 +782,30 @@ class MatchedFilterRatioControl:
         tstart = int(tstarts[j])
         n = leaf_bank.get_block_length(i)
         half = int(leaf_bank.effective_data_counts[i]) // 2
+        seg_len = len(ref_snr) if ref_snr is not None else 2 * (len(stilde) - 1)
 
         # Re-center the FFT block if the requested reach enters the FIR wrap region
         if t - reach - tstart < half or t + reach - tstart >= n - half:
-            tstart = min(max(t - n // 2, 0), len(ref_snr) - n)
+            tstart = min(max(t - n // 2, 0), seg_len - n)
         if t - reach - tstart < half or t + reach - tstart >= n - half:
             return None, None
 
         # Multiply the leaf FIR spectrum by the FFT of the parent SNR block
-        key = (ifo, cid, i, tstart)
+        key = (ifo, id(stilde), cid, i, tstart)
         if key not in self._fine_correlations:
-            block_key = (ifo, cid, tstart, n)
+            block_key = (ifo, id(stilde), cid, tstart, n)
             if block_key not in self._ref_blocks:
                 ref_block = (
-                    self._unclipped_parent_block(ifo, cid, stilde, tstart, n)
-                    if self._use_unclipped_vetoes
-                    else ref_snr[tstart : tstart + n]
+                    ref_snr[tstart : tstart + n]
+                    if (ref_snr is not None and not self._use_unclipped_vetoes)
+                    else self._parent_block(
+                        ifo,
+                        cid,
+                        stilde,
+                        tstart,
+                        n,
+                        unclipped=self._use_unclipped_vetoes,
+                    )
                 )
                 self._ref_blocks[block_key] = np.fft.fft(ref_block).astype(np.complex64)
             corr = FrequencySeries(
@@ -787,10 +824,15 @@ class MatchedFilterRatioControl:
         primaries = {
             ifo: self._record_triggers(ctx, ifo, res) for ifo, res in ctx.peaks.items()
         }
-        if self.do_followup and len(ctx.channels) > 1:
+        has_fup_targets = len(ctx.channels) > 1 or any(
+            ifo in self.seg_ifos for ifo in self.followup_only_ifos
+        )
+        if self.do_followup and has_fup_targets:
             self._follow_up_secondaries(ctx, primaries)
 
-    def _record_triggers(self, ctx, ifo, res, is_followup=False):
+    def _record_triggers(
+        self, ctx, ifo, res, is_followup=False, stilde=None, ref_snr=None
+    ):
         """Apply ``self.veto_callback`` (if set) to ``res`` and append surviving
         triggers for ``ifo``.
         """
@@ -802,7 +844,10 @@ class MatchedFilterRatioControl:
         # Map leaf-local template indices and sample lags to fine-bank indices and times
         coarse_index = ctx.leaf.node_id
         fine_indices, shifts, _ = self._groups[coarse_index]
-        stilde = ctx.tags[ifo]
+        if stilde is None:
+            stilde = ctx.tags[ifo]
+        if ref_snr is None and ifo in ctx.channels:
+            ref_snr = ctx.series(ifo)
         snrs = res.snr
         tstarts = res.block_starts
         phys_t = t_idxs - (shifts[ids_local] if shifts is not None else 0)
@@ -843,7 +888,7 @@ class MatchedFilterRatioControl:
                 ids_local,
                 t_idxs,
                 tstarts,
-                ctx.series(ifo),
+                ref_snr,
                 stilde,
             )
 
@@ -905,8 +950,9 @@ class MatchedFilterRatioControl:
         return ids_local, t_idxs
 
     def _follow_up_secondaries(self, ctx, primaries):
-        """Refilter surviving primary triggers from each detector in all other
-        active detectors across the configured follow-up window.
+        """Refilter surviving primary triggers from each primary detector in all
+        other active detectors (including follow-up-only detectors) across the
+        configured follow-up window.
         """
         bs = max(1, round(self.followup_bin_width * self.sample_rate))
         wlen = self.followup_num_bins * bs
@@ -914,49 +960,101 @@ class MatchedFilterRatioControl:
         fup_thresh = (
             0.0 if self.followup_threshold is None else float(self.followup_threshold)
         )
+        cid = ctx.leaf.node_id
 
-        # Follow up surviving primary triggers from each detector in all other detectors
+        # Follow up surviving primaries from each primary IFO in all other IFOs
         for ifo_a in ctx.channels:
             ids, t_idxs = primaries[ifo_a]
             if len(ids) == 0:
                 continue
             st_a = ctx.tags[ifo_a]
             t0_a, dt_a = float(st_a.start_time), float(st_a.delta_t)
-            for ifo_b in ctx.channels:
+            for ifo_b in self.seg_ifos:
                 if ifo_b == ifo_a:
                     continue
-                st_b = ctx.tags[ifo_b]
-                t0_b, dt_b = float(st_b.start_time), float(st_b.delta_t)
-                v0, v1 = st_b.analyze.start, st_b.analyze.stop
-                for local_id, t_a in zip(ids, t_idxs, strict=False):
-                    # Shift window by integer bins to stay in ifo_b's valid region
-                    t_center = round((t0_a + int(t_a) * dt_a - t0_b) / dt_b)
-                    raw_start = t_center - half
-                    if raw_start + wlen > v1:
-                        raw_start -= ((raw_start + wlen - v1 + bs - 1) // bs) * bs
-                    if raw_start < v0:
-                        raw_start += ((v0 - raw_start + bs - 1) // bs) * bs
-                    start = raw_start
-                    stop = start + ((min(start + wlen, v1) - start) // bs) * bs
-                    if start >= stop:
-                        continue
-                    self._followup[ifo_b] += 1
-                    res = ctx.refilter(
-                        ifo_b,
-                        windows=slice(start, stop),
-                        binsize=bs,
-                        threshold=fup_thresh,
-                        template_index=int(local_id),
-                    )
-                    if res.snr.size:
-                        if (
-                            self.followup_keep_loudest is not None
-                            and res.snr.size > self.followup_keep_loudest
+                is_fup_only = ifo_b in self.followup_only_ifos
+                if not is_fup_only and ifo_b not in ctx.channels:
+                    continue
+                target_segs = (
+                    self.segments[ifo_b] if is_fup_only else (ctx.tags[ifo_b],)
+                )
+                leaf_bank = (
+                    self.search.leaf_bank(self.root, ctx.leaf, ifo_b)
+                    if is_fup_only
+                    else None
+                )
+                profile_b = (
+                    self.search._call_profile(self.root, ifo_b) if is_fup_only else None
+                )
+                for st_b in target_segs:
+                    t0_b, dt_b = float(st_b.start_time), float(st_b.delta_t)
+                    v0, v1 = st_b.analyze.start, st_b.analyze.stop
+                    n_root = 2 * (len(st_b) - 1) if is_fup_only else 0
+                    for local_id, t_a in zip(ids, t_idxs, strict=False):
+                        t_center = round((t0_a + int(t_a) * dt_a - t0_b) / dt_b)
+                        if is_fup_only and (
+                            t_center + half <= v0 or t_center - half >= v1
                         ):
-                            keep_idx = np.sort(
-                                np.argpartition(
-                                    np.abs(res.snr), -self.followup_keep_loudest
-                                )[-self.followup_keep_loudest :]
+                            continue
+                        # Shift window by integer bins to stay in ifo_b's valid region
+                        raw_start = t_center - half
+                        if raw_start + wlen > v1:
+                            raw_start -= ((raw_start + wlen - v1 + bs - 1) // bs) * bs
+                        if raw_start < v0:
+                            raw_start += ((v0 - raw_start + bs - 1) // bs) * bs
+                        start = raw_start
+                        stop = start + ((min(start + wlen, v1) - start) // bs) * bs
+                        if start >= stop:
+                            continue
+                        self._followup[ifo_b] += 1
+                        if is_fup_only:
+                            idx_local = int(local_id)
+                            pad = max(
+                                int(leaf_bank.get_block_length(idx_local)),
+                                int(leaf_bank.effective_data_counts[idx_local]),
                             )
-                            res = type(res)(*(arr[keep_idx] for arr in res))
-                        self._record_triggers(ctx, ifo_b, res, is_followup=True)
+                            lo = max(0, start - pad)
+                            hi = min(n_root, stop + pad)
+                            parent_slice = self._parent_block(
+                                ifo_b, cid, st_b, lo, hi - lo, unclipped=False
+                            )
+                            res = leaf_bank.filter_series(
+                                parent_slice,
+                                windows=slice(start - lo, stop - lo),
+                                binsize=bs,
+                                threshold=fup_thresh,
+                                template_index=idx_local,
+                                profile=profile_b,
+                            )
+                            if res.snr.size:
+                                res = res._replace(
+                                    sample_indices=res.sample_indices + lo,
+                                    block_starts=res.block_starts + lo,
+                                )
+                        else:
+                            res = ctx.refilter(
+                                ifo_b,
+                                windows=slice(start, stop),
+                                binsize=bs,
+                                threshold=fup_thresh,
+                                template_index=int(local_id),
+                            )
+                        if res.snr.size:
+                            if (
+                                self.followup_keep_loudest is not None
+                                and res.snr.size > self.followup_keep_loudest
+                            ):
+                                keep_idx = np.sort(
+                                    np.argpartition(
+                                        np.abs(res.snr), -self.followup_keep_loudest
+                                    )[-self.followup_keep_loudest :]
+                                )
+                                res = type(res)(*(arr[keep_idx] for arr in res))
+                            self._record_triggers(
+                                ctx,
+                                ifo_b,
+                                res,
+                                is_followup=True,
+                                stilde=st_b,
+                                ref_snr=None,
+                            )

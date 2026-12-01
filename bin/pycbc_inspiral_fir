@@ -168,6 +168,7 @@ def main():
             "time_index": int,
             "snr": complex64,
             "sigmasq": float32,
+            "is_followup": np.uint8,
             **SignalConsistencyChain.columns,
         }
         if any(opt.psdvar_segment is not None for opt in ifo_opts.values()):

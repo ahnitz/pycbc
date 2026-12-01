@@ -398,6 +398,7 @@ def process_template(tnum):
     times_full = {}
     sds_full = {}
     tids_full = {}
+    fup_full = {}
     logger.debug("Obtaining trigs for template %i ..", tnum)
     for i, sngl in zip(trigs.ifos, trigs.singles, strict=True):
         # Apply cuts to triggers
@@ -408,6 +409,10 @@ def process_template(tnum):
 
         tids_full[i] = tids_uncut[trigger_keep_ids]
         times_full[i] = sngl["end_time"][trigger_keep_ids]
+        if "is_followup" in sngl.file[i]:
+            fup_full[i] = numpy.asarray(
+                sngl["is_followup"][trigger_keep_ids], dtype=bool
+            )
         logger.debug("%s:%s", i, len(tids_uncut))
         if len(tids_full[i]) < len(tids_uncut):
             logger.info("%s triggers cut", len(tids_uncut) - len(tids_full[i]))
@@ -420,253 +425,304 @@ def process_template(tnum):
         logger.info("No triggers in at least one ifo for template %i, skipping", tnum)
         return local_data
 
-    if type(rank_method.single_dtype) is list:
-        entries = [e[0] for e in rank_method.single_dtype]
-        if "snr" in entries:
-            min_snr = min([numpy.min(sds_full[i]["snr"]) for i in trigs.ifos])
-        else:
-            min_snr = None
-        if "sigmasq" in entries:
-            max_sigmasq = min([numpy.max(sds_full[i]["sigmasq"]) for i in trigs.ifos])
-        else:
-            max_sigmasq = None
-    else:
-        min_snr = None
-        max_sigmasq = None
-
-    # Test whether sds_full contains single arrays or record arrays
-    # this depends on the stat being used
-    try:
-        pivot_stat = sds_full[args.pivot_ifo]["snglstat"].copy()
-        fixed_stat = sds_full[args.fixed_ifo]["snglstat"].copy()
-    except IndexError:
-        pivot_stat = sds_full[args.pivot_ifo].copy()
-        fixed_stat = sds_full[args.fixed_ifo].copy()
-
-    pivot_sort = numpy.argsort(pivot_stat)
-    fixed_sort = numpy.argsort(fixed_stat)
-
-    if not rank_method.single_increasing:
-        pivot_sort = pivot_sort[::-1]
-        fixed_sort = fixed_sort[::-1]
-
-    # Loop over the single triggers and calculate the coincs they can form
-    start0 = 0
-    while start0 < len(sds_full[args.fixed_ifo]):
-        start1 = 0
-
-        end0 = start0 + args.batch_singles
-        end0 = min(end0, len(sds_full[args.fixed_ifo]))
-
-        fixed_idxs = fixed_sort[start0:end0]
-
-        times = times_full.copy()
-        times[args.fixed_ifo] = times_full[args.fixed_ifo][fixed_idxs]
-
-        sds = sds_full.copy()
-        sds[args.fixed_ifo] = sds_full[args.fixed_ifo][fixed_idxs]
-
-        tids = tids_full.copy()
-        tids[args.fixed_ifo] = tids_full[args.fixed_ifo][fixed_idxs]
-
-        # if decimation is being used precalculate the fixed network coincidences
-        if len(threshes) > 1:
-            fixed_ifos = [i for i in trigs.ifos if i != args.pivot_ifo]
-            fixed_times = {i: times[i] for i in fixed_ifos}
-
-            if len(fixed_ifos) > 1:
-                fixed_ids, fixed_slide = coinc.time_multi_coincidence(
-                    fixed_times, 0.0, args.coinc_threshold, fixed_ifos[0], fixed_ifos[1]
-                )
-                if len(fixed_slide) == 0:
-                    start0 += args.batch_singles
-                    continue
-
-                # list in ifo order of remaining trigger data
-                fixed_single_info = [(i, sds[i][fixed_ids[i]]) for i in fixed_ifos]
-                fixed_times = {i: fixed_times[i][fixed_ids[i]] for i in fixed_ifos}
-
-            else:
-                det = fixed_ifos[0]
-                fixed_ids = {det: numpy.arange(len(times[det]))}
-                fixed_single_info = [(i, sds[i]) for i in fixed_ifos]
-                fixed_times = {i: times[i] for i in fixed_ifos}
-
-        pivot_lims = {}
-        pivot_lower = {}
-        for kidx in range(1, len(threshes)):
-            # For each trigger in the fixed network calculate the limit int
-            # the pivot detector to pass the current decimation threshold
-            pivot_lims[kidx] = rank_method.coinc_lim_for_thresh(
-                fixed_single_info,
-                threshes[kidx],
-                args.pivot_ifo,
-                time_addition=args.coinc_threshold,
-                min_snr=min_snr,
-                max_sigmasq=max_sigmasq,
-            )
-            if not rank_method.single_increasing:
-                pivot_lims[kidx] *= -1.0
-            # subtract small amount to account for errors due to rounding
-            pivot_lims[kidx] -= 1e-6
-            # Get the minimum statistic required for all triggers at the
-            # current decimation threshold
-            pivot_lower[kidx] = pivot_lims[kidx].min()
-
-        while start1 < len(sds_full[args.pivot_ifo]):
-            end1 = start1 + args.batch_singles
-            end1 = min(end1, len(sds_full[args.pivot_ifo]))
-
-            pivot_idxs = pivot_sort[start1:end1]
-
-            times[args.pivot_ifo] = times_full[args.pivot_ifo][pivot_idxs]
-
-            sds[args.pivot_ifo] = sds_full[args.pivot_ifo][pivot_idxs]
-
-            tids[args.pivot_ifo] = tids_full[args.pivot_ifo][pivot_idxs]
-
-            # Do time coincidence for slides that will be kept after the last decimation
-            ids, slide = coinc.time_multi_coincidence(
-                times,
-                args.timeslide_interval * total_factors[-1],
-                args.coinc_threshold,
+    # Partition 3+ detector follow-up slides disjointly so additional IFOs lock to
+    # whichever detector is the follow-up target instead of pinning to fixed_ifo.
+    use_followup_partition = (
+        len(trigs.ifos) >= 3
+        and args.pivot_ifo in fup_full
+        and args.fixed_ifo in fup_full
+    )
+    if use_followup_partition:
+        partitions = [
+            (
                 args.pivot_ifo,
                 args.fixed_ifo,
-                max_slide=(
-                    max_slide // int(total_factors[-1])
-                    if max_slide is not None
-                    else None
-                ),
-            )
-            slide *= total_factors[-1]
+                1,
+                {args.pivot_ifo: ~fup_full[args.pivot_ifo]},
+            ),
+            (
+                args.fixed_ifo,
+                args.pivot_ifo,
+                -1,
+                {
+                    args.fixed_ifo: ~fup_full[args.fixed_ifo],
+                    args.pivot_ifo: fup_full[args.pivot_ifo],
+                },
+            ),
+        ]
+    else:
+        partitions = [(args.pivot_ifo, args.fixed_ifo, 1, {})]
 
-            single_info = [(i, sds[i][ids[i]]) for i in trigs.ifos]
-            cstat = rank_method.rank_stat_coinc(
-                single_info,
-                slide,
-                args.timeslide_interval,
-                to_shift=trigs.to_shift,
-                time_addition=args.coinc_threshold,
-            )
+    for pivot_ifo, fixed_ifo, slide_sign, mask_map in partitions:
+        times_part = {
+            i: times_full[i][mask_map[i]] if i in mask_map else times_full[i]
+            for i in trigs.ifos
+        }
+        sds_part = {
+            i: sds_full[i][mask_map[i]] if i in mask_map else sds_full[i]
+            for i in trigs.ifos
+        }
+        tids_part = {
+            i: tids_full[i][mask_map[i]] if i in mask_map else tids_full[i]
+            for i in trigs.ifos
+        }
+        if min(len(tids_part[i]) for i in trigs.ifos) == 0:
+            continue
 
-            # index values of the zerolag triggers
-            fi = numpy.where(slide == 0)[0]
+        to_shift_part = [-1 if i == pivot_ifo else 0 for i in trigs.ifos]
 
-            # index values of the background triggers
-            bi = numpy.where(slide != 0)[0]
-            bl = bi[cstat[bi] < threshes[-1]]
+        if type(rank_method.single_dtype) is list:
+            entries = [e[0] for e in rank_method.single_dtype]
+            if "snr" in entries:
+                min_snr = min([numpy.min(sds_part[i]["snr"]) for i in trigs.ifos])
+            else:
+                min_snr = None
+            if "sigmasq" in entries:
+                max_sigmasq = min(
+                    [numpy.max(sds_part[i]["sigmasq"]) for i in trigs.ifos]
+                )
+            else:
+                max_sigmasq = None
+        else:
+            min_snr = None
+            max_sigmasq = None
 
-            ti = numpy.concatenate([fi, bl])
+        # Test whether sds_part contains single arrays or record arrays
+        # this depends on the stat being used
+        try:
+            pivot_stat = sds_part[pivot_ifo]["snglstat"].copy()
+            fixed_stat = sds_part[fixed_ifo]["snglstat"].copy()
+        except IndexError:
+            pivot_stat = sds_part[pivot_ifo].copy()
+            fixed_stat = sds_part[fixed_ifo].copy()
 
-            ids = {i: t[ti] for i, t in ids.items()}
+        pivot_sort = numpy.argsort(pivot_stat)
+        fixed_sort = numpy.argsort(fixed_stat)
 
-            cstat = cstat[ti]
-            slide = slide[ti]
-            dec = numpy.concatenate(
-                [numpy.ones(len(fi)), numpy.repeat(eff_factors[-1], len(bl))]
-            )
+        if not rank_method.single_increasing:
+            pivot_sort = pivot_sort[::-1]
+            fixed_sort = fixed_sort[::-1]
 
-            try:
-                pivot_stat = sds[args.pivot_ifo]["snglstat"].copy()
-            except IndexError:
-                pivot_stat = sds[args.pivot_ifo].copy()
+        # Loop over the single triggers and calculate the coincs they can form
+        start0 = 0
+        while start0 < len(sds_part[fixed_ifo]):
+            start1 = 0
 
-            if not rank_method.single_increasing:
-                pivot_stat *= -1.0
+            end0 = start0 + args.batch_singles
+            end0 = min(end0, len(sds_part[fixed_ifo]))
 
-            # Starting from the largest decimation threshold, find the first decimation
-            # step where the loudest single detector trigger in pivot can pass the
-            # decimation threshold with any trigger in the fixed network
-            tidx = len(threshes)
-            for i in range(1, len(threshes)):
-                if pivot_stat[-1] >= pivot_lower[i]:
-                    tidx = i
-                    break
+            fixed_idxs = fixed_sort[start0:end0]
 
-            # loop through decimation steps starting from the first step where passing
-            # the threshold is possible
-            for kidx in range(tidx, len(threshes)):
-                # Remove triggers in pivot that cannot form coincidences above
-                # the current decimation threshold
-                pivot_cut = numpy.searchsorted(pivot_stat, pivot_lower[kidx])
+            times = times_part.copy()
+            times[fixed_ifo] = times_part[fixed_ifo][fixed_idxs]
 
-                pivot_s = pivot_stat[pivot_cut:]
+            sds = sds_part.copy()
+            sds[fixed_ifo] = sds_part[fixed_ifo][fixed_idxs]
 
-                test_times = fixed_times.copy()
-                test_times[args.pivot_ifo] = times[args.pivot_ifo][pivot_cut:]
+            tids = tids_part.copy()
+            tids[fixed_ifo] = tids_part[fixed_ifo][fixed_idxs]
 
-                # Do time coincidence for the current decimation factor
-                set_ids, set_slide = coinc.time_multi_coincidence(
-                    test_times,
-                    args.timeslide_interval * total_factors[kidx - 1],
+            # if decimation is being used precalculate the fixed network coincidences
+            if len(threshes) > 1:
+                fixed_ifos = [i for i in trigs.ifos if i != pivot_ifo]
+                fixed_times = {i: times[i] for i in fixed_ifos}
+
+                if len(fixed_ifos) > 1:
+                    fixed_ids, fixed_slide = coinc.time_multi_coincidence(
+                        fixed_times,
+                        0.0,
+                        args.coinc_threshold,
+                        fixed_ifos[0],
+                        fixed_ifos[1],
+                    )
+                    if len(fixed_slide) == 0:
+                        start0 += args.batch_singles
+                        continue
+
+                    # list in ifo order of remaining trigger data
+                    fixed_single_info = [(i, sds[i][fixed_ids[i]]) for i in fixed_ifos]
+                    fixed_times = {i: fixed_times[i][fixed_ids[i]] for i in fixed_ifos}
+
+                else:
+                    det = fixed_ifos[0]
+                    fixed_ids = {det: numpy.arange(len(times[det]))}
+                    fixed_single_info = [(i, sds[i]) for i in fixed_ifos]
+                    fixed_times = {i: times[i] for i in fixed_ifos}
+
+            pivot_lims = {}
+            pivot_lower = {}
+            for kidx in range(1, len(threshes)):
+                # For each trigger in the fixed network calculate the limit in
+                # the pivot detector to pass the current decimation threshold
+                pivot_lims[kidx] = rank_method.coinc_lim_for_thresh(
+                    fixed_single_info,
+                    threshes[kidx],
+                    pivot_ifo,
+                    time_addition=args.coinc_threshold,
+                    min_snr=min_snr,
+                    max_sigmasq=max_sigmasq,
+                )
+                if not rank_method.single_increasing:
+                    pivot_lims[kidx] *= -1.0
+                # subtract small amount to account for errors due to rounding
+                pivot_lims[kidx] -= 1e-6
+                # Get the minimum statistic required for all triggers at the
+                # current decimation threshold
+                pivot_lower[kidx] = pivot_lims[kidx].min()
+
+            while start1 < len(sds_part[pivot_ifo]):
+                end1 = start1 + args.batch_singles
+                end1 = min(end1, len(sds_part[pivot_ifo]))
+
+                pivot_idxs = pivot_sort[start1:end1]
+
+                times[pivot_ifo] = times_part[pivot_ifo][pivot_idxs]
+
+                sds[pivot_ifo] = sds_part[pivot_ifo][pivot_idxs]
+
+                tids[pivot_ifo] = tids_part[pivot_ifo][pivot_idxs]
+
+                # Find coincs for slides kept after the final decimation
+                ids, slide = coinc.time_multi_coincidence(
+                    times,
+                    args.timeslide_interval * total_factors[-1],
                     args.coinc_threshold,
-                    args.pivot_ifo,
-                    args.fixed_ifo,
+                    pivot_ifo,
+                    fixed_ifo,
                     max_slide=(
-                        max_slide // int(total_factors[kidx - 1])
+                        max_slide // int(total_factors[-1])
                         if max_slide is not None
                         else None
                     ),
                 )
-                set_slide *= total_factors[kidx - 1]
+                slide *= total_factors[-1]
 
-                # Remove foreground triggers
-                sets = set_slide != 0
-
-                # Each precalculated coincidence from the fixed network should
-                # be treated like a single trigger, only keep coincidences
-                # where all triggers from the fixed network coincidence are still
-                # together
-                for i in range(1, len(fixed_ifos)):
-                    sets *= set_ids[fixed_ifos[i - 1]] == set_ids[fixed_ifos[i]]
-
-                set_ids = {i: set_ids[i][sets] for i in trigs.ifos}
-                set_slide = set_slide[sets]
-
-                # Only keep coincidences where pivot has a single stat above the
-                # threshold calculated earlier
-                above = (
-                    pivot_s[set_ids[args.pivot_ifo]]
-                    >= pivot_lims[kidx][set_ids[fixed_ifos[0]]]
-                )
-
-                test_ids = {i: fixed_ids[i][set_ids[i][above]] for i in fixed_ifos}
-                test_ids[args.pivot_ifo] = set_ids[args.pivot_ifo][above] + pivot_cut
-                set_slide = set_slide[above]
-                test_single_info = [(i, sds[i][test_ids[i]]) for i in trigs.ifos]
-
-                test_cstat = rank_method.rank_stat_coinc(
-                    test_single_info,
-                    set_slide,
+                single_info = [(i, sds[i][ids[i]]) for i in trigs.ifos]
+                cstat = rank_method.rank_stat_coinc(
+                    single_info,
+                    slide,
                     args.timeslide_interval,
-                    to_shift=trigs.to_shift,
+                    to_shift=to_shift_part,
                     time_addition=args.coinc_threshold,
                 )
 
-                # Keep triggers in the current decimation range
-                test_bi = numpy.where(test_cstat >= threshes[kidx])[0]
-                test_bi = test_bi[test_cstat[test_bi] < threshes[kidx - 1]]
+                # index values of the zerolag triggers
+                fi = numpy.where(slide == 0)[0]
 
-                for i in trigs.ifos:
-                    ids[i] = numpy.concatenate([ids[i], test_ids[i][test_bi]])
-                cstat = numpy.concatenate([cstat, test_cstat[test_bi]])
-                slide = numpy.concatenate([slide, set_slide[test_bi]])
+                # index values of the background triggers
+                bi = numpy.where(slide != 0)[0]
+                bl = bi[cstat[bi] < threshes[-1]]
+
+                ti = numpy.concatenate([fi, bl])
+
+                ids = {i: t[ti] for i, t in ids.items()}
+
+                cstat = cstat[ti]
+                slide = slide[ti]
                 dec = numpy.concatenate(
-                    [dec, numpy.repeat(eff_factors[kidx - 1], len(test_bi))]
+                    [numpy.ones(len(fi)), numpy.repeat(eff_factors[-1], len(bl))]
                 )
 
-            # temporary storage for decimated trigger ids
-            for ifo in trigs.ifos:
-                addtime = times[ifo][ids[ifo]]
-                addtriggerid = tids[ifo][ids[ifo]]
-                local_data[f"{ifo}/time"] += [addtime]
-                local_data[f"{ifo}/trigger_id"] += [addtriggerid]
-            local_data["stat"] += [cstat]
-            local_data["decimation_factor"] += [dec]
-            local_data["timeslide_id"] += [slide]
-            local_data["template_id"] += [numpy.repeat(tnum, len(slide))]
-            start1 += args.batch_singles
-        start0 += args.batch_singles
+                try:
+                    pivot_stat = sds[pivot_ifo]["snglstat"].copy()
+                except IndexError:
+                    pivot_stat = sds[pivot_ifo].copy()
+
+                if not rank_method.single_increasing:
+                    pivot_stat *= -1.0
+
+                # Find the first decimation step where the loudest pivot trigger
+                # can pass the decimation threshold with any fixed trigger
+                tidx = len(threshes)
+                for i in range(1, len(threshes)):
+                    if pivot_stat[-1] >= pivot_lower[i]:
+                        tidx = i
+                        break
+
+                # Loop through decimation steps where passing the threshold
+                # is possible
+                for kidx in range(tidx, len(threshes)):
+                    # Remove triggers in pivot that cannot form coincidences above
+                    # the current decimation threshold
+                    pivot_cut = numpy.searchsorted(pivot_stat, pivot_lower[kidx])
+
+                    pivot_s = pivot_stat[pivot_cut:]
+
+                    test_times = fixed_times.copy()
+                    test_times[pivot_ifo] = times[pivot_ifo][pivot_cut:]
+
+                    # Do time coincidence for the current decimation factor
+                    set_ids, set_slide = coinc.time_multi_coincidence(
+                        test_times,
+                        args.timeslide_interval * total_factors[kidx - 1],
+                        args.coinc_threshold,
+                        pivot_ifo,
+                        fixed_ifo,
+                        max_slide=(
+                            max_slide // int(total_factors[kidx - 1])
+                            if max_slide is not None
+                            else None
+                        ),
+                    )
+                    set_slide *= total_factors[kidx - 1]
+
+                    # Remove foreground triggers
+                    sets = set_slide != 0
+
+                    # Each precalculated coincidence from the fixed network should
+                    # be treated like a single trigger, only keep coincidences
+                    # where all triggers from the fixed network coincidence are still
+                    # together
+                    for i in range(1, len(fixed_ifos)):
+                        sets *= set_ids[fixed_ifos[i - 1]] == set_ids[fixed_ifos[i]]
+
+                    set_ids = {i: set_ids[i][sets] for i in trigs.ifos}
+                    set_slide = set_slide[sets]
+
+                    # Only keep coincidences where pivot has a single stat above the
+                    # threshold calculated earlier
+                    above = (
+                        pivot_s[set_ids[pivot_ifo]]
+                        >= pivot_lims[kidx][set_ids[fixed_ifos[0]]]
+                    )
+
+                    test_ids = {i: fixed_ids[i][set_ids[i][above]] for i in fixed_ifos}
+                    test_ids[pivot_ifo] = set_ids[pivot_ifo][above] + pivot_cut
+                    set_slide = set_slide[above]
+                    test_single_info = [(i, sds[i][test_ids[i]]) for i in trigs.ifos]
+
+                    test_cstat = rank_method.rank_stat_coinc(
+                        test_single_info,
+                        set_slide,
+                        args.timeslide_interval,
+                        to_shift=to_shift_part,
+                        time_addition=args.coinc_threshold,
+                    )
+
+                    # Keep triggers in the current decimation range
+                    test_bi = numpy.where(test_cstat >= threshes[kidx])[0]
+                    test_bi = test_bi[test_cstat[test_bi] < threshes[kidx - 1]]
+
+                    for i in trigs.ifos:
+                        ids[i] = numpy.concatenate([ids[i], test_ids[i][test_bi]])
+                    cstat = numpy.concatenate([cstat, test_cstat[test_bi]])
+                    slide = numpy.concatenate([slide, set_slide[test_bi]])
+                    dec = numpy.concatenate(
+                        [dec, numpy.repeat(eff_factors[kidx - 1], len(test_bi))]
+                    )
+
+                # temporary storage for decimated trigger ids
+                for ifo in trigs.ifos:
+                    addtime = times[ifo][ids[ifo]]
+                    addtriggerid = tids[ifo][ids[ifo]]
+                    local_data[f"{ifo}/time"] += [addtime]
+                    local_data[f"{ifo}/trigger_id"] += [addtriggerid]
+                local_data["stat"] += [cstat]
+                local_data["decimation_factor"] += [dec]
+                local_data["timeslide_id"] += [slide * slide_sign]
+                local_data["template_id"] += [numpy.repeat(tnum, len(slide))]
+                start1 += args.batch_singles
+            start0 += args.batch_singles
     return local_data
 
 

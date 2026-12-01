@@ -171,6 +171,135 @@ class TestBoundedCoincidence(unittest.TestCase):
             self.assertIn(b"2 time slides plotted", png_bytes)
             self.assertIn(b"0 of the plotted slides have zero events", png_bytes)
 
+    def test_pycbc_coinc_findtrigs_followup_partition(self):
+        """Verify 3-detector H1L1V1 is_followup partitioning locks V1 to the
+        follow-up detector without double-counting dual-primary triggers.
+        """
+        script_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "bin",
+            "all_sky_search",
+            "pycbc_coinc_findtrigs",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_path = os.path.join(tmpdir, "bank.hdf")
+            trig_path = os.path.join(tmpdir, "trigs.hdf")
+            out_path = os.path.join(tmpdir, "coinc.hdf")
+
+            with h5py.File(bank_path, "w") as bf:
+                bf["template_hash"] = np.array([12345], dtype=np.int64)
+                bf["mass1"] = np.array([30.0], dtype=np.float64)
+                bf["mass2"] = np.array([30.0], dtype=np.float64)
+                bf["spin1z"] = np.array([0.0], dtype=np.float64)
+                bf["spin2z"] = np.array([0.0], dtype=np.float64)
+                bf.attrs["parameters"] = np.array(
+                    [b"mass1", b"mass2", b"spin1z", b"spin2z"]
+                )
+
+            # Construct disjoint 3-det test cases across one template:
+            # 1) t~100: H1 primary (100.0), L1 fup (105.0), V1 fup (105.0) -> slide=-50
+            # 2) t~200: L1 primary (200.0), H1 fup (205.0), V1 fup (205.0) -> slide=+50
+            #    plus decoy V1 at 200.0 (zero-lag with L1) that must NOT match H1(205.0)
+            # 3) t~300: H1 primary (300.0), L1 primary (300.0), V1 fup (300.0) -> 0
+            # 4) t~400: H1 primary (400.0), L1 primary (402.0), V1 fup (402.0) -> -20
+            ifo_rows = {
+                "H1": (
+                    [100.0, 205.0, 300.0, 400.0],
+                    [0, 1, 0, 0],
+                ),
+                "L1": (
+                    [105.0, 200.0, 300.0, 402.0],
+                    [1, 0, 0, 0],
+                ),
+                "V1": (
+                    [105.0, 200.0, 205.0, 300.0, 402.0],
+                    [1, 1, 1, 1, 1],
+                ),
+            }
+            with h5py.File(trig_path, "w") as tf:
+                ref_dt = h5py.special_dtype(ref=h5py.RegionReference)
+                for ifo, (times_list, fup_list) in ifo_rows.items():
+                    n = len(times_list)
+                    grp = tf.create_group(ifo)
+                    cols = {
+                        "end_time": np.array(times_list, dtype=np.float64),
+                        "snr": np.full(n, 8.0, dtype=np.float32),
+                        "coa_phase": np.zeros(n, dtype=np.float32),
+                        "chisq": np.full(n, 14.0, dtype=np.float32),
+                        "chisq_dof": np.full(n, 8, dtype=np.int32),
+                        "sigmasq": np.full(n, 1.0, dtype=np.float32),
+                        "is_followup": np.array(fup_list, dtype=np.uint8),
+                        "template_hash": np.full(n, 12345, dtype=np.int64),
+                        "template_id": np.zeros(n, dtype=np.int64),
+                    }
+                    for cname, arr in cols.items():
+                        ds = grp.create_dataset(cname, data=arr)
+                        rds = grp.create_dataset(
+                            f"{cname}_template", (1,), dtype=ref_dt
+                        )
+                        rds[0] = ds.regionref[0:n]
+                    grp["template_boundaries"] = np.array([0, n], dtype=np.int64)
+                    sgrp = grp.create_group("search")
+                    sgrp["start_time"] = np.array([50], dtype=np.int64)
+                    sgrp["end_time"] = np.array([450], dtype=np.int64)
+                    sgrp["non_threshold_time"] = np.array([25.0], dtype=np.float64)
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "--trigger-files",
+                    trig_path,
+                    "--template-bank",
+                    bank_path,
+                    "--pivot-ifo",
+                    "H1",
+                    "--fixed-ifo",
+                    "L1",
+                    "--ranking-statistic",
+                    "quadsum",
+                    "--sngl-ranking",
+                    "newsnr",
+                    "--timeslide-interval",
+                    "0.1",
+                    "--coinc-threshold",
+                    "0.01",
+                    "--loudest-keep-values",
+                    "[0:1]",
+                    "--output-file",
+                    out_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            with h5py.File(out_path, "r") as cf:
+                slides = cf["timeslide_id"][:]
+                h1_t = cf["H1/time"][:]
+                l1_t = cf["L1/time"][:]
+                v1_t = cf["V1/time"][:]
+                found = {
+                    (
+                        round(float(h_t), 1),
+                        round(float(l_t), 1),
+                        round(float(v_t), 1),
+                        int(slide_id),
+                    )
+                    for h_t, l_t, v_t, slide_id in zip(
+                        h1_t, l1_t, v1_t, slides, strict=True
+                    )
+                }
+                expected = {
+                    (100.0, 105.0, 105.0, -50),
+                    (205.0, 200.0, 205.0, 50),
+                    (300.0, 300.0, 300.0, 0),
+                    (400.0, 402.0, 402.0, -20),
+                }
+                self.assertEqual(len(slides), 4)
+                self.assertEqual(found, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

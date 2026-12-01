@@ -827,6 +827,143 @@ class TestMatchedFilterRatio(unittest.TestCase):
             )
             bank.close_filehandler()
 
+    @unittest.skipUnless(HAS_MATCHEDFILTER, "matchedfilter package is not installed")
+    def test_followup_only_ifos(self):
+        """Verify followup_only_ifos skips primary filtering while still
+        running secondary follow-up windows and signal-consistency vetoes.
+        """
+        sample_rate = 2048.0
+        seg_len = 64.0
+        n_samples = round(sample_rate * seg_len)
+        t_inj = 20.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_path = os.path.join(tmpdir, "bank_3lvl.hdf")
+            htilde, delta_f, flen, f_low = _make_synthetic_fir_bank(
+                bank_path, num_levels=3, sample_rate=sample_rate, seg_len=seg_len
+            )
+            psd = (
+                pycbc.psd.analytical.aLIGOZeroDetHighPower(flen, delta_f, f_low)
+                * (pycbc.DYN_RANGE_FAC**2)
+            ).astype(np.float32)
+            sigma_val = float(sigma(htilde, psd=psd, low_frequency_cutoff=f_low))
+            sig_unit = htilde / sigma_val
+            freqs = np.arange(flen) * delta_f
+            phase = np.exp(-2j * np.pi * freqs * t_inj).astype(np.complex64)
+
+            def _make_seg(snr_inj, seed):
+                rng = np.random.default_rng(seed)
+                noise_fd = TimeSeries(
+                    rng.standard_normal(n_samples).astype(np.float32),
+                    delta_t=1.0 / sample_rate,
+                ).to_frequencyseries()
+                w_fd = noise_fd.numpy() / np.sqrt(n_samples * sample_rate / 2.0)
+                stilde = FrequencySeries(
+                    (
+                        w_fd * np.sqrt(np.maximum(psd.numpy(), 0.0))
+                        + snr_inj * sig_unit.numpy() * phase
+                    ).astype(np.complex64),
+                    delta_f=delta_f,
+                    epoch=1000.0,
+                )
+                stilde[0] = 0.0
+                stilde[len(stilde) - 1] = 0.0
+                stilde.psd = psd
+                stilde.analyze = slice(4096, n_samples - 4096)
+                stilde.cumulative_index = 4096
+                return stilde
+
+            bank = RatioFilterBank(
+                bank_path,
+                filter_length=flen,
+                delta_f=delta_f,
+                dtype=np.complex64,
+                low_frequency_cutoff=f_low,
+            )
+            veto_chain = SignalConsistencyChain(
+                SingleDetPowerChisq(num_bins=16),
+                steps=["power", "newsnr:5.5:lower:remove"],
+                window=int(sample_rate),
+            )
+
+            # 1. Pure noise in H1 + loud SNR=14 in followup-only V1 yields zero triggers
+            segs_v1_loud = {"H1": [_make_seg(0.0, 1)], "V1": [_make_seg(14.0, 2)]}
+            v1_only_loud = MatchedFilterRatioControl(
+                bank,
+                segs_v1_loud,
+                snr_threshold=6.0,
+                high_frequency_cutoff=sample_rate * 0.45,
+                cluster_window=1.0,
+                followup_bin_width=0.1,
+                followup_num_bins=20,
+                followup_keep_loudest=5,
+                followup_only_ifos=["V1"],
+            )
+            self.assertAlmostEqual(v1_only_loud.detector_time, 60.0)
+            trigs_empty, fup_empty = v1_only_loud.run(veto_callback=veto_chain.values)
+            self.assertEqual(len(trigs_empty["H1"].get("snr", ())), 0)
+            self.assertEqual(len(trigs_empty["V1"].get("snr", ())), 0)
+            self.assertEqual(fup_empty["V1"], 0)
+
+            # 2. H1 primary (SNR=15) follows up V1 (sub-threshold SNR=4.5) cleanly
+            segs_hv = {"H1": [_make_seg(15.0, 3)], "V1": [_make_seg(4.5, 4)]}
+            ctrl_fup_only = MatchedFilterRatioControl(
+                bank,
+                segs_hv,
+                snr_threshold=6.0,
+                high_frequency_cutoff=sample_rate * 0.45,
+                cluster_window=1.0,
+                followup_bin_width=0.1,
+                followup_num_bins=20,
+                followup_keep_loudest=5,
+                followup_only_ifos=["V1"],
+            )
+            ctrl_full = MatchedFilterRatioControl(
+                bank,
+                segs_hv,
+                snr_threshold=6.0,
+                high_frequency_cutoff=sample_rate * 0.45,
+                cluster_window=1.0,
+                followup_bin_width=0.1,
+                followup_num_bins=20,
+                followup_keep_loudest=5,
+            )
+            trigs_fo, fup_fo = ctrl_fup_only.run(veto_callback=veto_chain.values)
+            trigs_full, fup_full = ctrl_full.run(veto_callback=veto_chain.values)
+
+            self.assertGreater(fup_fo["V1"], 0)
+            self.assertEqual(fup_fo["V1"], fup_full["V1"])
+            self.assertTrue(np.all(trigs_fo["V1"]["is_followup"]))
+            v_fo = trigs_fo["V1"]
+            v_fu = trigs_full["V1"]
+            p_fo = int(np.argmax(np.abs(v_fo["snr"])))
+            p_fu = int(np.argmax(np.abs(v_fu["snr"])))
+            self.assertAlmostEqual(
+                abs(v_fo["snr"][p_fo]), abs(v_fu["snr"][p_fu]), places=3
+            )
+            self.assertLess(
+                float(v_fo["chisq"][p_fo]) / float(v_fo["chisq_dof"][p_fo]), 2.5
+            )
+            self.assertAlmostEqual(
+                float(v_fo["chisq"][p_fo]), float(v_fu["chisq"][p_fu]), delta=0.05
+            )
+            self.assertAlmostEqual(
+                v_fo["time_index"][p_fo] / sample_rate, t_inj, delta=0.01
+            )
+
+            # 3. Only followup_only_ifos active -> returns empty cleanly
+            ctrl_no_prim = MatchedFilterRatioControl(
+                bank,
+                {"V1": [_make_seg(14.0, 5)]},
+                snr_threshold=6.0,
+                followup_bin_width=0.1,
+                followup_num_bins=20,
+                followup_only_ifos=["V1"],
+            )
+            trigs_np, fup_np = ctrl_no_prim.run()
+            self.assertEqual(len(trigs_np["V1"].get("snr", ())), 0)
+            self.assertEqual(fup_np["V1"], 0)
+            bank.close_filehandler()
+
 
 if __name__ == "__main__":
     unittest.main()
