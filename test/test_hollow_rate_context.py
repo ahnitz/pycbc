@@ -290,6 +290,194 @@ class TestHollowRateContext(unittest.TestCase):
         self.assertLess(with_offset[1], base[1] - 4.0)
         self.assertGreater(with_offset[1], no_offset[1])
 
+    def test_min_lr_mode_and_gate_fallback(self):
+        # Context triggers across t in [70, 220]:
+        # - Baseline quiet grid (~0.5 Hz) except gaps around gate edges
+        # - One-sided right burst at [104, 118] -> cand at t=100 has quiet L, loud R
+        # - Two-sided storm at [132, 148] and [152, 168] -> cand at t=150 has loud L & R
+        # - Gate-adjacent right burst at [204, 215] (left [170, 198] empty) -> t=200
+        # - Gate-adjacent left burst at [255, 266] (right [272, 300] empty) -> t=270
+        times, tids, durs, cds, chisqs = [], [], [], [], []
+        tid_seq = 0
+        for t in np.arange(70.0, 170.0, 2.0):
+            times.append(t)
+            tids.append(tid_seq % 200)
+            durs.append(1.0)
+            cds.append(8)
+            chisqs.append(10.0)
+            tid_seq += 1
+        # One-sided burst on right of t=100
+        for dt in np.linspace(4.0, 15.0, 30):
+            times.append(100.0 + dt)
+            tids.append(1000 + tid_seq)
+            durs.append(1.0)
+            cds.append(8)
+            chisqs.append(10.0)
+            tid_seq += 1
+        # Two-sided storm around t=150 (high chisq on both sides)
+        for side in (-1.0, 1.0):
+            for dt in np.linspace(4.0, 15.0, 25):
+                times.append(150.0 + side * dt)
+                tids.append(2000 + tid_seq)
+                durs.append(1.0)
+                cds.append(8)
+                chisqs.append(40.0)
+                tid_seq += 1
+        # Gate-edge storm on right of t=200 (left [170, 198] empty)
+        for dt in np.linspace(4.0, 15.0, 28):
+            times.append(200.0 + dt)
+            tids.append(3000 + tid_seq)
+            durs.append(1.0)
+            cds.append(8)
+            chisqs.append(40.0)
+            tid_seq += 1
+        # Gate-edge storm on left of t=270 (right [272, 300] empty)
+        for dt in np.linspace(4.0, 15.0, 28):
+            times.append(270.0 - dt)
+            tids.append(4000 + tid_seq)
+            durs.append(1.0)
+            cds.append(8)
+            chisqs.append(40.0)
+            tid_seq += 1
+
+        ctx_t = np.array(times, dtype=np.float64)
+        ctx_tid = np.array(tids, dtype=np.int32)
+        ctx_dur = np.array(durs, dtype=np.float64)
+        ctx_cd = np.array(cds, dtype=np.int32)
+        ctx_chisq = np.array(chisqs, dtype=np.float32)
+
+        # Unsorted evaluation order to verify eval_order alignment
+        eval_t = np.array([270.0, 100.0, 200.0, 150.0, 350.0], dtype=np.float64)
+        eval_tid = np.array([4, 1, 3, 2, 5], dtype=np.int32)
+        eval_dur = np.array([1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+
+        union_ctx = HollowRateContext(outer_window=20.0, inner_window=2.0)
+        min_ctx = HollowRateContext(
+            outer_window=20.0, inner_window=2.0, window_mode="min_lr"
+        )
+        self.assertEqual(union_ctx.window_mode, "union")
+        with self.assertRaises(ValueError):
+            HollowRateContext(outer_window=20.0, inner_window=2.0, window_mode="bad")
+
+        u_out = union_ctx.evaluate(
+            eval_t,
+            eval_tid,
+            eval_dur,
+            ctx_end_time=ctx_t,
+            ctx_template_id=ctx_tid,
+            ctx_template_duration=ctx_dur,
+            ctx_chisq=ctx_chisq,
+            ctx_chisq_dof=ctx_cd,
+        )
+        m_out = min_ctx.evaluate(
+            eval_t,
+            eval_tid,
+            eval_dur,
+            ctx_end_time=ctx_t,
+            ctx_template_id=ctx_tid,
+            ctx_template_duration=ctx_dur,
+            ctx_chisq=ctx_chisq,
+            ctx_chisq_dof=ctx_cd,
+        )
+
+        # idx 1 (t=100): one-sided burst drops to quiet left rate under min_lr
+        self.assertGreater(u_out["hollow_rate_tid"][1], 1.1)
+        self.assertLess(m_out["hollow_rate_tid"][1], 0.65)
+        self.assertLess(m_out["hollow_rate_tid_same"][1], 0.65)
+        # idx 3 (t=150): two-sided storm stays elevated across all columns
+        self.assertGreater(m_out["hollow_rate_tid"][3], 1.3)
+        self.assertGreater(m_out["hollow_rate_tid_same"][3], 1.3)
+        self.assertGreater(m_out["hollow_min_lr_hi"][3], 1.3)
+        # idx 2 (t=200, only_r) and idx 0 (t=270, only_l): gate-adjacent storms caught
+        self.assertGreater(m_out["hollow_rate_tid"][2], 1.4)
+        self.assertGreater(m_out["hollow_min_lr_hi"][2], 1.4)
+        self.assertGreater(m_out["hollow_rate_tid"][0], 1.4)
+        self.assertGreater(m_out["hollow_min_lr_hi"][0], 1.4)
+        # idx 4 (t=350, both sides empty): safely returns zero
+        self.assertEqual(m_out["hollow_rate_tid"][4], 0.0)
+
+    def test_median_normalization_invariance(self):
+        # Uniform grid at 1 Hz vs 2 Hz with an identical 4x storm at t=100
+        def _make_stream(step):
+            grid = np.arange(0.0, 200.0, step, dtype=np.float64)
+            storm = np.linspace(93.0, 107.0, int(round(32.0 / step)))
+            t = np.concatenate([grid, storm])
+            tid = np.arange(len(t), dtype=np.int32)
+            dur = np.ones(len(t), dtype=np.float64)
+            cd = np.full(len(t), 8, dtype=np.int32)
+            return t, tid, dur, cd
+
+        ctx = HollowRateContext(
+            outer_window=10.0,
+            inner_window=2.0,
+            window_mode="min_lr",
+            normalize_median=True,
+        )
+        t1, tid1, dur1, cd1 = _make_stream(1.0)
+        t2, tid2, dur2, cd2 = _make_stream(0.5)
+        r1 = ctx.evaluate(
+            np.array([50.0, 100.0]),
+            np.array([0, 1]),
+            np.array([1.0, 1.0]),
+            ctx_end_time=t1,
+            ctx_template_id=tid1,
+            ctx_template_duration=dur1,
+            ctx_chisq_dof=cd1,
+        )
+        r2 = ctx.evaluate(
+            np.array([50.0, 100.0]),
+            np.array([0, 1]),
+            np.array([1.0, 1.0]),
+            ctx_end_time=t2,
+            ctx_template_id=tid2,
+            ctx_template_duration=dur2,
+            ctx_chisq_dof=cd2,
+        )
+        # Quiet baseline (idx 0) normalizes near 1.0 regardless of stream density
+        np.testing.assert_allclose(r1["hollow_rate_tid"][0], 1.0, atol=0.15)
+        np.testing.assert_allclose(r2["hollow_rate_tid"][0], 1.0, atol=0.15)
+        # Relative storm excess (idx 1) matches across 1 Hz and 2 Hz baselines
+        np.testing.assert_allclose(
+            r1["hollow_rate_tid"][1], r2["hollow_rate_tid"][1], rtol=0.15
+        )
+        # Sparse zero-median context stream leaves rates finite without dividing by zero
+        r_sparse = ctx.evaluate(
+            np.array([50.0]),
+            np.array([0]),
+            np.array([1.0]),
+            ctx_end_time=np.array([0.0, 1000.0]),
+            ctx_template_id=np.array([0, 1], dtype=np.int32),
+            ctx_template_duration=np.array([1.0, 1.0]),
+            ctx_chisq_dof=np.array([8, 8], dtype=np.int32),
+        )
+        self.assertEqual(r_sparse["hollow_rate_tid"][0], 0.0)
+
+    def test_cli_options_and_defaults(self):
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        HollowRateContext.insert_option_group(parser)
+
+        default_args = parser.parse_args([])
+        ctx_default = HollowRateContext.from_cli(default_args)
+        self.assertFalse(ctx_default.do)
+        self.assertEqual(ctx_default.window_mode, "union")
+        self.assertFalse(ctx_default.normalize_median)
+
+        custom_args = parser.parse_args(
+            [
+                "--hollow-rate-outer-window",
+                "30.0",
+                "--hollow-rate-mode",
+                "min_lr",
+                "--hollow-rate-normalize-median",
+            ]
+        )
+        ctx_custom = HollowRateContext.from_cli(custom_args)
+        self.assertTrue(ctx_custom.do)
+        self.assertEqual(ctx_custom.window_mode, "min_lr")
+        self.assertTrue(ctx_custom.normalize_median)
+
 
 if __name__ == "__main__":
     unittest.main()
