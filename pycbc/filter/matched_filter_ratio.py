@@ -553,7 +553,7 @@ class MatchedFilterRatioControl:
                             triggers[ifo][col].append(arr)
                     has_followup[ifo] += worker_followup[ifo]
                 for ifo, gid_map in worker_fup_time.items():
-                    arr = self.followup_time[ifo]
+                    arr = self.followup_time.get(ifo)
                     if arr is not None:
                         for gid, dur in gid_map.items():
                             arr[gid] += dur
@@ -621,7 +621,9 @@ class MatchedFilterRatioControl:
             ifo: collections.defaultdict(list) for ifo in self.instruments
         }
         self._followup = dict.fromkeys(self.instruments, 0)
-        self._followup_time = {ifo: {} for ifo in self.followup_only_ifos}
+        self._followup_time = {
+            ifo: {} for ifo in self.followup_only_ifos if ifo in self.seg_ifos
+        }
 
         if not self.primary_ifos:
             return {ifo: {} for ifo in self.instruments}, self._followup

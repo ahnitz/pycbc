@@ -966,6 +966,19 @@ class TestMatchedFilterRatio(unittest.TestCase):
             trigs_np, fup_np = ctrl_no_prim.run()
             self.assertEqual(len(trigs_np["V1"].get("snr", ())), 0)
             self.assertEqual(fup_np["V1"], 0)
+
+            # 4. Primary-only segments when followup_only_ifos is absent from segments
+            ctrl_prim_absent = MatchedFilterRatioControl(
+                bank,
+                {"H1": [_make_seg(14.0, 6)]},
+                snr_threshold=6.0,
+                followup_bin_width=0.1,
+                followup_num_bins=20,
+                followup_only_ifos=["V1"],
+            )
+            trigs_pa, _ = ctrl_prim_absent.run()
+            self.assertGreater(len(trigs_pa["H1"]["snr"]), 0)
+            self.assertNotIn("V1", ctrl_prim_absent.followup_time)
             bank.close_filehandler()
 
 
