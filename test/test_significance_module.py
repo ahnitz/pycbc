@@ -229,11 +229,70 @@ for method in significance._significance_meth_dict:
 
         setattr(SignificanceMethodTest, f"test_{method}_{function}", meth_test)
 
+
+class CombineFarsTest(unittest.TestCase):
+    def test_nlouder_floor_suppressed_only_for_shorter_other_combo(self):
+        bg_time = {"H1": 10.0, "L1": 12.0, "H1L1": 10000.0}
+        sig_dict = {
+            "H1": {"method": "n_louder"},
+            "L1": {"method": "n_louder"},
+            "H1L1": {"method": "trigger_fit"},
+        }
+        in_combo_time = {
+            "H1": np.array([1, 1, 1, 1], dtype=float),
+            "L1": np.array([1, 1, 0, 1], dtype=float),
+            "H1L1": np.array([1, 1, 0, 0], dtype=float),
+        }
+        # Event 0: H1L1 with n_louder=0 in H1 & L1 -> both 1DET floors suppressed
+        # Event 1: H1L1 with H1 n_louder=2 (3/10) & L1 n_louder=0 -> keep H1, drop L1
+        # Event 2: H1-only with H1 n_louder=0 -> keep H1 own floor (1/10)
+        # Event 3: L1-only during H1 open time (L1 T_bg 12 > H1 T_bg 10) -> drop H1 floor
+        far_by_combo = {
+            "H1": np.array([1.0 / 10.0, 3.0 / 10.0, 1.0 / 10.0, 1.0 / 10.0]),
+            "L1": np.array([1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0, 1.0 / 12.0]),
+            "H1L1": np.array([1e-4, 5e-2, 1e-4, 1e-4]),
+        }
+        coinc_type = np.array([b"H1L1", b"H1L1", b"H1", b"L1"])
+
+        combined = significance.combine_fars(
+            far_by_combo,
+            in_combo_time,
+            coinc_type,
+            bg_time,
+            sig_dict,
+            combos=["H1", "L1", "H1L1"],
+        )
+        expected = np.array([1e-4, 3.0 / 10.0 + 5e-2, 1.0 / 10.0, 1.0 / 12.0])
+        np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
+
+    def test_combine_fars_str_and_empty_inputs(self):
+        bg_time = {"H1": 10.0, "H1L1": 1000.0}
+        sig_dict = {"H1": {"method": "n_louder"}, "H1L1": {"method": "n_louder"}}
+        combined_str = significance.combine_fars(
+            {"H1": np.array([1.0 / 10.0]), "H1L1": np.array([1.0 / 1000.0])},
+            {"H1": np.array([1.0]), "H1L1": np.array([1.0])},
+            np.array(["H1L1"]),
+            bg_time,
+            sig_dict,
+        )
+        np.testing.assert_allclose(combined_str, [1.0 / 1000.0], rtol=1e-12)
+
+        combined_empty = significance.combine_fars(
+            {"H1": np.array([]), "H1L1": np.array([])},
+            {"H1": np.array([]), "H1L1": np.array([])},
+            np.array([], dtype="S4"),
+            bg_time,
+            sig_dict,
+        )
+        self.assertEqual(len(combined_empty), 0)
+
+
 # create and populate unittest's test suite
 suite = unittest.TestSuite()
 test_loader = unittest.TestLoader()
 suite.addTest(test_loader.loadTestsFromTestCase(SignificanceMethodTest))
 suite.addTest(test_loader.loadTestsFromTestCase(SignificanceParserTest))
+suite.addTest(test_loader.loadTestsFromTestCase(CombineFarsTest))
 
 if __name__ == "__main__":
     results = unittest.TextTestRunner(verbosity=2).run(suite)

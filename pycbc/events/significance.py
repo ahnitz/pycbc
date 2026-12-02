@@ -508,3 +508,81 @@ def apply_far_limit(far, significance_dict, combo=None):
                 far[this_combo_idx], significance_dict[ifo_combo]["far_limit"]
             )
     return far_out
+
+
+def combine_fars(
+    far_by_combo,
+    in_combo_time,
+    coinc_type,
+    background_time_by_combo,
+    significance_dict,
+    combos=None,
+):
+    """
+    Combine per-combination FAR arrays across active detector combinations.
+
+    Sums each active channel's FAR for every event while suppressing the
+    finite-sample ``(0 + 1) / T_bg`` upper-bound floor from another ``n_louder``
+    channel when that channel observed zero louder background events
+    (``fore_n_louder == 0``) and has strictly shorter background time than the
+    event's own combination.
+
+    Parameters
+    ----------
+    far_by_combo : dict
+        Mapping from detector combination name to 1-D array of FAR values (Hz)
+        evaluated for each foreground event.
+    in_combo_time : dict
+        Mapping from detector combination name to 1-D boolean/0-1 mask array
+        indicating whether each event fell inside that combination's live time.
+    coinc_type : numpy.ndarray
+        1-D array of combination labels (``bytes`` or ``str``) identifying the
+        detected combination of each foreground event.
+    background_time_by_combo : dict
+        Mapping from detector combination name to background live time
+        (seconds) used when computing ``far_by_combo``.
+    significance_dict : dict
+        Significance configuration dictionary returned by
+        ``digest_significance_options``.
+    combos : sequence of str, optional
+        Ordered detector combination names to combine. Defaults to
+        ``list(far_by_combo.keys())``.
+
+    Returns
+    -------
+    combined_far : numpy.ndarray
+        Combined FAR array (Hz) across active combinations for each event.
+    """
+    combo_list = list(far_by_combo.keys()) if combos is None else list(combos)
+    coinc_arr = np.asarray(coinc_type)
+    is_bytes = coinc_arr.dtype.kind == "S"
+    combined_far = np.zeros(len(coinc_arr), dtype=float)
+
+    for combo in combo_list:
+        active_mask = np.asarray(in_combo_time[combo], dtype=bool)
+        far_vals = np.asarray(far_by_combo[combo], dtype=float)
+        contrib = np.where(active_mask, far_vals, 0.0)
+
+        # Suppress zero-count n_louder floors from shorter-T_bg channels
+        bg_time_combo = float(background_time_by_combo.get(combo, 0.0))
+        method = significance_dict.get(combo, {}).get("method", "n_louder")
+        if method == "n_louder" and bg_time_combo > 0.0 and len(coinc_arr) > 0:
+            floor_far = 1.0 / bg_time_combo
+            is_zero_louder = far_vals <= floor_far * (1.0 + 1e-12)
+            if np.any(is_zero_louder):
+                other_longer = np.zeros(len(coinc_arr), dtype=bool)
+                for other_combo in combo_list:
+                    if (
+                        other_combo != combo
+                        and float(background_time_by_combo.get(other_combo, 0.0))
+                        > bg_time_combo
+                    ):
+                        other_val = (
+                            other_combo.encode("utf-8") if is_bytes else other_combo
+                        )
+                        other_longer |= coinc_arr == other_val
+                contrib = np.where(is_zero_louder & other_longer, 0.0, contrib)
+
+        combined_far += contrib
+
+    return combined_far
