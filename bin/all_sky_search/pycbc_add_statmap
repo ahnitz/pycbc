@@ -394,11 +394,13 @@ if injection_style:
     for bg_fname in args.background_files:
         bg_f = pycbc.io.HFile(bg_fname, "r")
         ifo_combo_key = bg_f.attrs["ifos"].replace(" ", "")
+        bg_time[ifo_combo_key] = bg_f.attrs["background_time"]
+        bg_time_exc[ifo_combo_key] = bg_f.attrs["background_time_exc"]
         _, far[ifo_combo_key], _ = significance.get_far(
             bg_f["background/stat"][:],
             f["foreground/stat"][:],
             bg_f["background/decimation_factor"][:],
-            bg_f.attrs["background_time"],
+            bg_time[ifo_combo_key],
             **significance_dict[ifo_combo_key],
         )
 
@@ -406,7 +408,7 @@ if injection_style:
             bg_f["background_exc/stat"][:],
             f["foreground/stat"][:],
             bg_f["background_exc/decimation_factor"][:],
-            bg_f.attrs["background_time_exc"],
+            bg_time_exc[ifo_combo_key],
             **significance_dict[ifo_combo_key],
         )
         bg_f.close()
@@ -415,11 +417,13 @@ else:
     # background included
     for f_in in files:
         ifo_combo_key = get_ifo_string(f_in).replace(" ", "")
+        bg_time[ifo_combo_key] = f_in.attrs["background_time"]
+        bg_time_exc[ifo_combo_key] = f_in.attrs["background_time_exc"]
         _, far[ifo_combo_key], _ = significance.get_far(
             f_in["background/stat"][:],
             f["foreground/stat"][:],
             f_in["background/decimation_factor"][:],
-            f_in.attrs["background_time"],
+            bg_time[ifo_combo_key],
             **significance_dict[ifo_combo_key],
         )
 
@@ -427,7 +431,7 @@ else:
             f_in["background_exc/stat"][:],
             f["foreground/stat"][:],
             f_in["background_exc/decimation_factor"][:],
-            f_in.attrs["background_time_exc"],
+            bg_time_exc[ifo_combo_key],
             **significance_dict[ifo_combo_key],
         )
 
@@ -435,18 +439,23 @@ del ifo_combo_key
 
 logger.info("Combining false alarm rates from all available backgrounds")
 
-# Convert dictionary of whether the ifo combination is available at trigger
-# time into a 2D mask
-# Iterating over all_ifo_combos ensures that ordering remains the same
-isincombo_mask = np.array([list(is_in_combo_time[ct]) for ct in all_ifo_combos])
-
-# Create n_combos by n_triggers arrays of FARs
-fg_fars = np.array([list(far[ct]) for ct in all_ifo_combos])
-fg_fars_exc = np.array([list(far_exc[ct]) for ct in all_ifo_combos])
-
-# Combine the FARs with the mask to obtain the new ifars
-fg_fars_out = np.sum(isincombo_mask * fg_fars, axis=0)
-fg_fars_exc_out = np.sum(isincombo_mask * fg_fars_exc, axis=0)
+# Combine the FARs across active combinations for each foreground trigger
+fg_fars_out = significance.combine_fars(
+    far,
+    is_in_combo_time,
+    fg_coinc_type,
+    bg_time,
+    significance_dict,
+    combos=all_ifo_combos,
+)
+fg_fars_exc_out = significance.combine_fars(
+    far_exc,
+    is_in_combo_time,
+    fg_coinc_type,
+    bg_time_exc,
+    significance_dict,
+    combos=all_ifo_combos,
+)
 
 # Apply any limits as appropriate
 fg_fars_out = significance.apply_far_limit(
@@ -459,7 +468,7 @@ fg_fars_exc_out = significance.apply_far_limit(
 fg_ifar = conv.sec_to_year(1.0 / fg_fars_out)
 fg_ifar_exc = conv.sec_to_year(1.0 / fg_fars_exc_out)
 fg_time = f.attrs["foreground_time"]
-del isincombo_mask, fg_fars, fg_fars_exc, _
+del _
 
 f.attrs["foreground_time_exc"] = f.attrs["foreground_time"]
 if not injection_style:
@@ -765,9 +774,14 @@ while True:
         )
         is_in_combo_time[key][idx_within_segment] = np.ones_like(idx_within_segment)
 
-    isincombo_mask = np.array([list(is_in_combo_time[ct]) for ct in all_ifo_combos])
-    fg_fars = np.array([list(far[ct]) for ct in all_ifo_combos])
-    fg_fars_out = np.sum(isincombo_mask * fg_fars, axis=0)
+    fg_fars_out = significance.combine_fars(
+        far,
+        is_in_combo_time,
+        fg_coinc_type,
+        bg_time_ct,
+        significance_dict,
+        combos=all_ifo_combos,
+    )
     fg_fars_out = significance.apply_far_limit(
         fg_fars_out,
         significance_dict,
