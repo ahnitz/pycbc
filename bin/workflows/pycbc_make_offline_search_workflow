@@ -942,7 +942,12 @@ for inj_file, tag in zip(inj_files, inj_tags, strict=True):
     )
 
     insps = wf.merge_single_detector_hdf_files(
-        workflow, hdfbank, insps, output_dir, tags=ctags
+        workflow,
+        hdfbank,
+        insps,
+        output_dir,
+        tags=ctags,
+        context_files=full_insps,
     )
     # coincidence for injections
     inj_coinc = {}

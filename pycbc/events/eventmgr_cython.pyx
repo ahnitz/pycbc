@@ -401,3 +401,99 @@ def get_coinc_indexes_cython_twodet_twocoinc(
 
     return outpos
 
+
+cdef inline void _bit_add(
+    cnp.int32_t[:] bit, Py_ssize_t max_rank, Py_ssize_t idx, int delta
+) noexcept nogil:
+    while idx <= max_rank:
+        bit[idx] += delta
+        idx += idx & -idx
+
+
+cdef inline int _bit_prefix(cnp.int32_t[:] bit, Py_ssize_t idx) noexcept nogil:
+    cdef int total = 0
+    while idx > 0:
+        total += bit[idx]
+        idx -= idx & -idx
+    return total
+
+
+@boundscheck(False)
+@wraparound(False)
+def hollow_rate_counts_cython(
+    double[:] eval_times,
+    cnp.int32_t[:] eval_lo_rank,
+    cnp.int32_t[:] eval_hi_rank,
+    double[:] ctx_times,
+    cnp.int32_t[:] ctx_tids,
+    cnp.int32_t[:] ctx_dur_rank,
+    double inner_half,
+    double outer_half,
+    cnp.int32_t[:] counts,
+    cnp.int32_t[:] bit,
+    cnp.int32_t[:] out_tid_count,
+    cnp.int32_t[:] out_tid_same_count,
+):
+    """Count distinct templates in ``[t-outer, t-inner] U [t+inner, t+outer]``."""
+    cdef Py_ssize_t n_eval = eval_times.shape[0]
+    cdef Py_ssize_t n_ctx = ctx_times.shape[0]
+    cdef Py_ssize_t max_rank = bit.shape[0] - 1
+    cdef Py_ssize_t l_start = 0
+    cdef Py_ssize_t l_end = 0
+    cdef Py_ssize_t r_start = 0
+    cdef Py_ssize_t r_end = 0
+    cdef Py_ssize_t k
+    cdef int distinct = 0
+    cdef int tid, rank, lo_r, hi_r
+    cdef double t, l_lo, l_hi, r_lo, r_hi
+
+    with nogil:
+        for k in range(n_eval):
+            t = eval_times[k]
+            l_lo = t - outer_half
+            l_hi = t - inner_half
+            r_lo = t + inner_half
+            r_hi = t + outer_half
+
+            while l_end < n_ctx and ctx_times[l_end] <= l_hi:
+                tid = ctx_tids[l_end]
+                if counts[tid] == 0:
+                    distinct += 1
+                    _bit_add(bit, max_rank, ctx_dur_rank[l_end], 1)
+                counts[tid] += 1
+                l_end += 1
+
+            while l_start < l_end and ctx_times[l_start] < l_lo:
+                tid = ctx_tids[l_start]
+                counts[tid] -= 1
+                if counts[tid] == 0:
+                    distinct -= 1
+                    _bit_add(bit, max_rank, ctx_dur_rank[l_start], -1)
+                l_start += 1
+
+            while r_end < n_ctx and ctx_times[r_end] <= r_hi:
+                tid = ctx_tids[r_end]
+                if counts[tid] == 0:
+                    distinct += 1
+                    _bit_add(bit, max_rank, ctx_dur_rank[r_end], 1)
+                counts[tid] += 1
+                r_end += 1
+
+            while r_start < r_end and ctx_times[r_start] < r_lo:
+                tid = ctx_tids[r_start]
+                counts[tid] -= 1
+                if counts[tid] == 0:
+                    distinct -= 1
+                    _bit_add(bit, max_rank, ctx_dur_rank[r_start], -1)
+                r_start += 1
+
+            out_tid_count[k] = distinct
+            lo_r = eval_lo_rank[k]
+            hi_r = eval_hi_rank[k]
+            if hi_r >= lo_r:
+                out_tid_same_count[k] = _bit_prefix(bit, hi_r) - _bit_prefix(
+                    bit, lo_r - 1
+                )
+            else:
+                out_tid_same_count[k] = 0
+

@@ -9,6 +9,7 @@ import h5py
 import numpy
 
 from pycbc import add_common_pycbc_options, init_logging
+from pycbc.events.context import HollowRateContext
 from pycbc.io import HFile
 
 logger = logging.getLogger(__name__)
@@ -57,9 +58,11 @@ parser.add_argument(
     default=6,
     help="Set HDF compression level in the output file (default 6)",
 )
+HollowRateContext.insert_option_group(parser)
 args = parser.parse_args()
 
 init_logging(args.verbose)
+hollow_context = HollowRateContext.from_cli(args)
 
 
 def _open_hfile(fname):
@@ -214,6 +217,20 @@ for ifo in ifos:
         )
         del data
         region(f, key, full_boundaries, unsort)
+
+    if hollow_context.do:
+        logger.info("computing hollow-window context features for %s", ifo)
+        ctx_cols = hollow_context.evaluate_hdf_group(f, ifo)
+        for col, data in ctx_cols.items():
+            key = f"{ifo}/{col}"
+            f.create_dataset(
+                key,
+                data=data,
+                compression="gzip",
+                compression_opts=args.compression_level,
+                shuffle=True,
+            )
+            region(f, key, full_boundaries, unsort)
 
 f.close()
 logger.info("done")

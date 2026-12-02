@@ -384,11 +384,14 @@ def make_foreground_censored_veto(
 
 
 def merge_single_detector_hdf_files(
-    workflow, bank_file, trigger_files, out_dir, tags=None
+    workflow, bank_file, trigger_files, out_dir, tags=None, context_files=None
 ):
     if tags is None:
         tags = []
     out = FileList()
+    use_ctx = context_files is not None and workflow.cp.has_option_tags(
+        "hdf_trigger_merge", "hollow-rate-outer-window", tags
+    )
     if workflow.cp.has_option_tags("workflow-coincidence", "combined-merge-file", tags):
         node = MergeExecutable(
             workflow.cp,
@@ -399,6 +402,8 @@ def merge_single_detector_hdf_files(
         ).create_node()
         node.add_input_opt("--bank-file", bank_file)
         node.add_input_list_opt("--trigger-files", trigger_files)
+        if use_ctx and len(context_files) > 0:
+            node.add_input_opt("--hollow-rate-context-file", context_files[0])
         node.new_output_file_opt(workflow.analysis_time, ".hdf", "--output-file")
         workflow += node
         out += node.output_files
@@ -413,6 +418,10 @@ def merge_single_detector_hdf_files(
         node.add_input_list_opt(
             "--trigger-files", trigger_files.find_output_with_ifo(ifo)
         )
+        if use_ctx:
+            ctx_ifo = context_files.find_output_with_ifo(ifo)
+            if len(ctx_ifo) > 0:
+                node.add_input_opt("--hollow-rate-context-file", ctx_ifo[0])
         node.new_output_file_opt(workflow.analysis_time, ".hdf", "--output-file")
         workflow += node
         out += node.output_files

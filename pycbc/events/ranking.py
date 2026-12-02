@@ -188,6 +188,133 @@ def newsnr_sgveto_autochisq(
     return nsnr[0]
 
 
+def newsnr_sgveto_autochisq_context(
+    snr,
+    brchisq,
+    sgchisq,
+    autochisq,
+    rate_tid=None,
+    rate_tid_same=None,
+    min_lr_hi=None,
+    time_reversed_asym=None,
+    a1_weight=1.0,
+    b2_weight=0.75,
+    a1_alpha=0.75,
+    a1_db_rate_tid=2.3760714285714277,
+    a1_db_rate_tid_same=1.2342857142857124,
+    a1_db_min_lr_hi=0.5735714285714266,
+    a1_cap=5.0,
+    a1_w_tid=0.45,
+    a1_w_tid_same=0.45,
+    a1_w_min_lr_hi=0.1,
+    b2_scale=1.35,
+    **kwargs,
+):
+    """Calculate newsnr_sgveto_autochisq penalized by hollow context rates
+    and/or time-reversed chirp asymmetry.
+
+    Parameters
+    ----------
+    snr : float or array_like
+        Matched-filter SNR values.
+    brchisq : float or array_like
+        Reduced power chi-squared values.
+    sgchisq : float or array_like
+        Sine-Gaussian chi-squared values.
+    autochisq : float or array_like
+        Reduced autocorrelation chi-squared values.
+    rate_tid : float or array_like, optional
+        Hollow-window distinct-template trigger rate (Hz). Default is None.
+    rate_tid_same : float or array_like, optional
+        Hollow-window same-duration distinct-template rate (Hz). Default is
+        None.
+    min_lr_hi : float or array_like, optional
+        Minimum left/right hollow-window high-chisq rate (Hz). Default is None.
+    time_reversed_asym : float or array_like, optional
+        Forward- vs. time-reversed chirp-asymmetry statistic. Default is None.
+    a1_weight : float, optional
+        Weight on the hollow-window context penalty. Default is 1.0.
+    b2_weight : float, optional
+        Weight on the time-reversed chirp-asymmetry penalty. Default is 0.75.
+    a1_alpha : float, optional
+        Rational penalty slope on excess hollow context rate. Default is 0.75.
+    a1_db_rate_tid : float, optional
+        Deadband for ``rate_tid`` (Hz). Default is 2.3760714285714277.
+    a1_db_rate_tid_same : float, optional
+        Deadband for ``rate_tid_same`` (Hz). Default is 1.2342857142857124.
+    a1_db_min_lr_hi : float, optional
+        Deadband for ``min_lr_hi`` (Hz). Default is 0.5735714285714266.
+    a1_cap : float, optional
+        Maximum normalized excess per hollow-rate term. Default is 5.0.
+    a1_w_tid : float, optional
+        Weight for normalized ``rate_tid`` excess. Default is 0.45.
+    a1_w_tid_same : float, optional
+        Weight for normalized ``rate_tid_same`` excess. Default is 0.45.
+    a1_w_min_lr_hi : float, optional
+        Weight for normalized ``min_lr_hi`` excess. Default is 0.1.
+    b2_scale : float, optional
+        Scale factor converting ``time_reversed_asym`` to an SNR ceiling.
+        Default is 1.35.
+    **kwargs
+        Additional keyword arguments forwarded to
+        :func:`newsnr_sgveto_autochisq`.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        Re-weighted SNR values matching scalar/array type of ``snr``.
+    """
+    base = np.array(
+        newsnr_sgveto_autochisq(snr, brchisq, sgchisq, autochisq, **kwargs),
+        ndmin=1,
+        dtype=np.float64,
+    )
+    score = base.copy()
+
+    # Subtract weighted hollow-window background rate penalty when provided
+    if (
+        a1_weight != 0.0
+        and rate_tid is not None
+        and rate_tid_same is not None
+        and min_lr_hi is not None
+    ):
+        excess_total = np.zeros_like(base)
+        for rate_vals, deadband, term_weight in (
+            (rate_tid, a1_db_rate_tid, a1_w_tid),
+            (rate_tid_same, a1_db_rate_tid_same, a1_w_tid_same),
+            (min_lr_hi, a1_db_min_lr_hi, a1_w_min_lr_hi),
+        ):
+            rate_arr = np.asarray(rate_vals, dtype=np.float64)
+            excess = np.clip(
+                np.where(
+                    np.isfinite(rate_arr),
+                    (rate_arr - deadband) / max(deadband, 1e-6),
+                    0.0,
+                ),
+                0.0,
+                a1_cap,
+            )
+            excess_total += float(term_weight) * excess
+        penalty_a1 = np.maximum(0.0, base - base / (1.0 + a1_alpha * excess_total))
+        score -= float(a1_weight) * penalty_a1
+
+    # Subtract weighted time-reversed chirp-asymmetry penalty where finite
+    if b2_weight != 0.0 and time_reversed_asym is not None:
+        asymmetry = np.asarray(time_reversed_asym, dtype=np.float64)
+        finite = np.isfinite(asymmetry)
+        if np.any(finite):
+            penalty_b2 = np.zeros_like(base)
+            penalty_b2[finite] = np.maximum(
+                0.0, base[finite] - float(b2_scale) * asymmetry[finite]
+            )
+            score -= float(b2_weight) * penalty_b2
+
+    np.maximum(score, 0.0, out=score)
+    if hasattr(snr, "__len__"):
+        return score
+    return score[0]
+
+
 def newsnr_sgveto_psdvar(
     snr, brchisq, sgchisq, psd_var_val, min_expected_psdvar=0.65, **kwargs
 ):
@@ -457,6 +584,16 @@ def get_newsnr_sgveto_psdvar_scaled_threshold(trigs, **kwargs):
     return np.array(nsnr_sg_psdt, ndmin=1, dtype=np.float32)
 
 
+def _reduced_chisq_and_autochisq(trigs):
+    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
+    red_brchisq = trigs["chisq"][:] / dof
+    auto_dof = trigs["cont_chisq_dof"][:]
+    red_autochisq = np.where(
+        auto_dof > 0, trigs["cont_chisq"][:] / np.maximum(auto_dof, 1), 1.0
+    )
+    return red_brchisq, red_autochisq
+
+
 def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     """Calculate newsnr re-weighted by sine-Gaussian and auto-chisq vetoes.
 
@@ -472,12 +609,7 @@ def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     numpy.ndarray
         Array of re-weighted SNR values.
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
-    red_brchisq = trigs["chisq"][:] / dof
-    auto_dof = trigs["cont_chisq_dof"][:]
-    red_autochisq = np.where(
-        auto_dof > 0, trigs["cont_chisq"][:] / np.maximum(auto_dof, 1), 1.0
-    )
+    red_brchisq, red_autochisq = _reduced_chisq_and_autochisq(trigs)
     nsnr_sga = newsnr_sgveto_autochisq(
         trigs["snr"][:],
         red_brchisq,
@@ -488,12 +620,92 @@ def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     return np.array(nsnr_sga, ndmin=1, dtype=np.float32)
 
 
+def _eval_context_ranking(trigs, use_hollow, use_timereversed, **kwargs):
+    red_brchisq, red_autochisq = _reduced_chisq_and_autochisq(trigs)
+    vals = newsnr_sgveto_autochisq_context(
+        trigs["snr"][:],
+        red_brchisq,
+        trigs["sg_chisq"][:],
+        red_autochisq,
+        rate_tid=trigs["hollow_rate_tid"][:] if use_hollow else None,
+        rate_tid_same=trigs["hollow_rate_tid_same"][:] if use_hollow else None,
+        min_lr_hi=trigs["hollow_min_lr_hi"][:] if use_hollow else None,
+        time_reversed_asym=trigs["time_reversed_asym"][:] if use_timereversed else None,
+        **kwargs,
+    )
+    return np.array(vals, ndmin=1, dtype=np.float32)
+
+
+def get_newsnr_sgveto_autochisq_context(trigs, **kwargs):
+    """Calculate newsnr_sgveto_autochisq penalized by hollow context and
+    time-reversed chirp asymmetry.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays.
+    **kwargs
+        Keyword arguments forwarded to :func:`newsnr_sgveto_autochisq_context`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    return _eval_context_ranking(
+        trigs, use_hollow=True, use_timereversed=True, **kwargs
+    )
+
+
+def get_newsnr_sgveto_autochisq_hollow(trigs, **kwargs):
+    """Calculate newsnr_sgveto_autochisq penalized by hollow-window context.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays.
+    **kwargs
+        Keyword arguments forwarded to :func:`newsnr_sgveto_autochisq_context`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    return _eval_context_ranking(
+        trigs, use_hollow=True, use_timereversed=False, **kwargs
+    )
+
+
+def get_newsnr_sgveto_autochisq_timereversed(trigs, **kwargs):
+    """Calculate newsnr_sgveto_autochisq penalized by time-reversed asymmetry.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays.
+    **kwargs
+        Keyword arguments forwarded to :func:`newsnr_sgveto_autochisq_context`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    return _eval_context_ranking(
+        trigs, use_hollow=False, use_timereversed=True, **kwargs
+    )
+
+
 sngls_ranking_function_dict = {
     "snr": get_snr,
     "newsnr": get_newsnr,
     "new_snr": get_newsnr,
     "newsnr_sgveto": get_newsnr_sgveto,
     "newsnr_sgveto_autochisq": get_newsnr_sgveto_autochisq,
+    "newsnr_sgveto_autochisq_context": get_newsnr_sgveto_autochisq_context,
+    "newsnr_sgveto_autochisq_hollow": get_newsnr_sgveto_autochisq_hollow,
+    "newsnr_sgveto_autochisq_timereversed": get_newsnr_sgveto_autochisq_timereversed,
     "newsnr_sgveto_psdvar": get_newsnr_sgveto_psdvar,
     "newsnr_sgveto_psdvar_threshold": get_newsnr_sgveto_psdvar_threshold,
     "newsnr_sgveto_psdvar_scaled": get_newsnr_sgveto_psdvar_scaled,
@@ -510,6 +722,15 @@ reqd_datasets["newsnr_sgveto_autochisq"] = reqd_datasets["newsnr_sgveto"] + [
     "cont_chisq",
     "cont_chisq_dof",
 ]
+reqd_datasets["newsnr_sgveto_autochisq_hollow"] = reqd_datasets[
+    "newsnr_sgveto_autochisq"
+] + ["hollow_rate_tid", "hollow_rate_tid_same", "hollow_min_lr_hi"]
+reqd_datasets["newsnr_sgveto_autochisq_timereversed"] = reqd_datasets[
+    "newsnr_sgveto_autochisq"
+] + ["time_reversed_asym"]
+reqd_datasets["newsnr_sgveto_autochisq_context"] = reqd_datasets[
+    "newsnr_sgveto_autochisq_hollow"
+] + ["time_reversed_asym"]
 reqd_datasets["newsnr_sgveto_psdvar"] = reqd_datasets["newsnr_sgveto"] + ["psd_var_val"]
 reqd_datasets["newsnr_sgveto_psdvar_threshold"] = reqd_datasets["newsnr_sgveto_psdvar"]
 reqd_datasets["newsnr_sgveto_psdvar_scaled"] = reqd_datasets["newsnr_sgveto_psdvar"]
