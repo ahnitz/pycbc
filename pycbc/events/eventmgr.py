@@ -568,6 +568,12 @@ class EventManager:
             if self.opt.psdvar_segment is not None:
                 f["psd_var_val"] = self.events["psd_var_val"]
 
+            if (
+                getattr(self.opt, "time_reversed_window", None) is not None
+                and "time_reversed_asym" in self.events.dtype.names
+            ):
+                f["time_reversed_asym"] = self.events["time_reversed_asym"]
+
         if self.opt.trig_start_time:
             f["search/start_time"] = numpy.array([self.opt.trig_start_time])
             search_start_time = float(self.opt.trig_start_time)
@@ -1210,6 +1216,12 @@ class EventManagerMultiDet(EventManagerMultiDetBase):
 
                 if self.opt.psdvar_segment is not None:
                     f["psd_var_val"] = ifo_events["psd_var_val"]
+
+                if (
+                    getattr(self.opt, "time_reversed_window", None) is not None
+                    and "time_reversed_asym" in ifo_events.dtype.names
+                ):
+                    f["time_reversed_asym"] = ifo_events["time_reversed_asym"]
 
             if self.opt.trig_start_time:
                 f["search/start_time"] = numpy.array(

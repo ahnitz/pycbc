@@ -28,6 +28,7 @@ from pycbc.vetoes.autochisq import SingleDetAutoChisq
 from pycbc.vetoes.bank_chisq import SingleDetBankVeto
 from pycbc.vetoes.chisq import SingleDetPowerChisq
 from pycbc.vetoes.sgchisq import SingleDetSGChisq
+from pycbc.vetoes.timereversed import SingleDetTimeReversed
 
 logger = logging.getLogger("pycbc.vetoes.chain")
 
@@ -67,6 +68,7 @@ class SignalConsistencyChain:
         SingleDetBankVeto,
         SingleDetAutoChisq,
         SingleDetSGChisq,
+        SingleDetTimeReversed,
     )
     columns = {col: dtype for cls in TESTS for col, dtype in cls.columns.items()}
 

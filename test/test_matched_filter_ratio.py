@@ -31,6 +31,7 @@ from pycbc.vetoes.autochisq import SingleDetAutoChisq
 from pycbc.vetoes.chain import SignalConsistencyChain
 from pycbc.vetoes.chisq import SingleDetPowerChisq
 from pycbc.vetoes.sgchisq import SingleDetSGChisq
+from pycbc.vetoes.timereversed import SingleDetTimeReversed
 from pycbc.waveform import compress, get_fd_waveform
 from pycbc.waveform.bank import RatioFilterBank
 
@@ -913,6 +914,105 @@ class TestMatchedFilterRatio(unittest.TestCase):
                 t_valid,
                 delta=0.01,
             )
+            bank.close_filehandler()
+
+    @unittest.skipUnless(HAS_MATCHEDFILTER, "matchedfilter is not installed")
+    def test_time_reversed_chirp_asymmetry(self):
+        """Verify SingleDetTimeReversed separates chirps from blip glitches."""
+        self.assertFalse(SingleDetTimeReversed().do)
+        self.assertIsNone(SingleDetTimeReversed().evaluate_batch(None, 0))
+
+        sample_rate = 2048.0
+        seg_len = 64.0
+        n_samples = round(sample_rate * seg_len)
+        analyze = slice(8192, n_samples - 8192)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_path = os.path.join(tmpdir, "bank_tr.hdf")
+            htilde, delta_f, flen, f_low = _make_synthetic_fir_bank(
+                bank_path, num_levels=2, sample_rate=sample_rate, seg_len=seg_len
+            )
+            bank = RatioFilterBank(
+                bank_path,
+                filter_length=flen,
+                delta_f=delta_f,
+                dtype=np.complex64,
+                low_frequency_cutoff=f_low,
+            )
+            psd = pycbc.psd.aLIGOZeroDetHighPower(flen, delta_f, f_low)
+            psd_arr = (psd.numpy() * (pycbc.DYN_RANGE_FAC**2)).astype(np.float32)
+            psd_arr[psd_arr == 0] = np.float32(1e-6 * np.max(psd_arr))
+            psd = FrequencySeries(psd_arr, delta_f=delta_f)
+
+            sig_norm = float(
+                sigma(
+                    htilde,
+                    psd=psd,
+                    low_frequency_cutoff=f_low,
+                    high_frequency_cutoff=900.0,
+                )
+            )
+            freqs = np.arange(flen) * delta_f
+            sig_unit = htilde.numpy() / sig_norm
+
+            # Forward chirp at t=36s + 80 Hz sine-Gaussian blip at t=16s
+            t_fwd = 36.0
+            t_blip = 16.0
+            fwd_fd = 20.0 * sig_unit * np.exp(-2j * np.pi * freqs * t_fwd)
+            band = (freqs >= f_low) & (freqs < 900.0) & (psd_arr > 0.0)
+            td_norm = np.sqrt(np.sum(band) * delta_f)
+            t_arr = np.arange(n_samples) / sample_rate
+            dt_blip = t_arr - t_blip
+            blip_td = TimeSeries(
+                (
+                    80.0
+                    * td_norm
+                    * np.exp(-0.5 * (dt_blip / 0.01) ** 2)
+                    * np.cos(2.0 * np.pi * 80.0 * dt_blip)
+                ).astype(np.float32),
+                delta_t=1.0 / sample_rate,
+            )
+            blip_fd = blip_td.to_frequencyseries().numpy() * np.sqrt(
+                np.maximum(psd_arr, 0.0)
+            )
+
+            rng = np.random.default_rng(19)
+            noise_fd = (rng.normal(size=flen) + 1j * rng.normal(size=flen)) * np.sqrt(
+                psd_arr / (4.0 * delta_f)
+            )
+            noise_fd[0] = 0.0
+            noise_fd[-1] = 0.0
+
+            stilde = FrequencySeries(
+                (noise_fd + fwd_fd + blip_fd).astype(np.complex64),
+                delta_f=delta_f,
+                epoch=1000.0,
+            )
+            stilde.psd = psd
+            stilde.analyze = analyze
+            stilde.cumulative_index = analyze.start
+
+            chain = SignalConsistencyChain(
+                SingleDetTimeReversed(window=0.50),
+                steps=["timereversed"],
+            )
+            ctrl = MatchedFilterRatioControl(
+                bank,
+                {"H1": [stilde]},
+                snr_threshold=5.5,
+                high_frequency_cutoff=900.0,
+                cluster_window=1.0,
+            )
+            trigs, _ = ctrl.run(veto_callback=chain.values)
+            h1 = trigs["H1"]
+            times = h1["time_index"] / sample_rate
+            asym = h1["time_reversed_asym"]
+
+            fwd_mask = np.abs(times - t_fwd) < 0.2
+            blip_mask = (times >= 15.0) & (times < 26.0)
+            self.assertTrue(np.any(fwd_mask) and np.any(blip_mask))
+            self.assertGreater(float(np.max(asym[fwd_mask])), 4.0)
+            self.assertLess(float(np.max(asym[blip_mask])), 2.5)
             bank.close_filehandler()
 
 

@@ -1628,7 +1628,13 @@ class RatioFilterBank(FilterBank):
         return self._parent_specs[key]
 
     def reconstruct_fine_template(
-        self, top_template, coarse_index, filter_index, leaf_bank
+        self,
+        top_template,
+        coarse_index,
+        filter_index,
+        leaf_bank,
+        block_length=None,
+        sample_shift=0,
     ):
         """
         Reconstruct and cache the frequency-domain template for a leaf filter
@@ -1645,27 +1651,54 @@ class RatioFilterBank(FilterBank):
         leaf_bank : matchedfilter.TimeDomainFilterBank
             The leaf filter bank containing the FIR filter spectra and block
             lengths.
+        block_length : int, optional
+            Optional target FFT block length in samples (defaults to
+            ``leaf_bank.get_block_length(filter_index)``).
+        sample_shift : int, optional
+            Optional integer sample shift to restore onto the reconstructed
+            template so ``t = 0`` aligns with the unshifted trigger time
+            (default: 0).
 
         Returns
         -------
         tmplt : FrequencySeries
-            The reconstructed fine-bank template on the leaf FFT block grid.
+            The reconstructed fine-bank template on the target FFT block grid.
         """
         filter_index = int(filter_index)
-        key = (coarse_index, filter_index)
+        leaf_block = int(leaf_bank.get_block_length(filter_index))
+        target_block = leaf_block if block_length is None else int(block_length)
+        shift = int(sample_shift)
+        key = (
+            (coarse_index, filter_index, target_block)
+            if shift == 0
+            else (coarse_index, filter_index, target_block, shift)
+        )
         if key not in self._fine_templates:
-            block_length = leaf_bank.get_block_length(filter_index)
-            freq_length = block_length // 2 + 1
+            freq_length = target_block // 2 + 1
             sample_rate = float(leaf_bank.data_sample_rate)
-            delta_f = sample_rate / block_length
+            delta_f = sample_rate / target_block
             step = round(delta_f / top_template.delta_f)
-            filt_f = leaf_bank.get_filter_f(filter_index)
+            if target_block == leaf_block:
+                filt_f = leaf_bank.get_filter_f(filter_index)[:freq_length]
+            else:
+                taps, counts, _ = self.get_firs(coarse_index, level=1)
+                tap_count = int(counts[filter_index])
+                stride = max(1, (tap_count + target_block - 1) // target_block)
+                n_fft = stride * target_block
+                spectra, _ = _mf.template_spectra(
+                    taps[filter_index : filter_index + 1], [tap_count], n_fft
+                )
+                filt_f = spectra[0, ::stride][:freq_length]
             parent_spec = self._parent_spectrum(
-                top_template, coarse_index, block_length, step
+                top_template, coarse_index, target_block, step
             )
             fine_indices, _, _ = self._groups[coarse_index]
+            spec = np.conj(filt_f) * parent_spec / sample_rate
+            if shift != 0:
+                freqs = np.arange(freq_length, dtype=np.float64) * delta_f
+                spec = spec * np.exp(-2j * np.pi * freqs * (shift / sample_rate))
             tmplt = FrequencySeries(
-                np.conj(filt_f[:freq_length]) * parent_spec / sample_rate,
+                spec,
                 delta_f=delta_f,
                 dtype=self.dtype,
             )

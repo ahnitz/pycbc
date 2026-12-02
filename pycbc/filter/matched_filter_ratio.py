@@ -861,12 +861,19 @@ class MatchedFilterRatioControl:
                 stilde,
             )
 
-            def _template(j):
+            def _template(j, block_length=None):
+                shift = (
+                    int(shifts[ids_local[j]])
+                    if (block_length is not None and shifts is not None)
+                    else 0
+                )
                 tmplt = self.bank.reconstruct_fine_template(
                     self.top_template,
                     coarse_index,
                     ids_local[j],
                     leaf_bank,
+                    block_length=block_length,
+                    sample_shift=shift,
                 )
                 step = round(tmplt.delta_f / stilde.delta_f)
                 psd_key = (id(stilde.psd), step, len(tmplt))
