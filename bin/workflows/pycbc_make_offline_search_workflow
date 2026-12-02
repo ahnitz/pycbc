@@ -392,11 +392,19 @@ for ifocomb in ifo_combos(ifo_ids.keys()):
 analyze_singles = workflow.cp.has_section(
     "workflow-singles"
 ) and workflow.cp.has_option_tags("workflow-singles", "analyze", tags=None)
+followup_only_ifos = set()
+if workflow.cp.has_section("inspiral") and workflow.cp.has_option_tags(
+    "inspiral", "followup-only-ifos", tags=None
+):
+    followup_only_ifos = set(
+        workflow.cp.get_opt_tags("inspiral", "followup-only-ifos", tags=None).split()
+    )
+singles_ifos = [ifo for ifo in ifo_ids if ifo not in followup_only_ifos]
 
 # The single-detector findtrigs and statmap jobs work differently
 # - set these up here
 
-for ifo in ifo_ids:
+for ifo in singles_ifos:
     if not analyze_singles:
         continue
     inspcomb = wf.select_files_by_ifo_combination([ifo], insps)
@@ -419,7 +427,7 @@ check_stop("statmap", container, workflow, finalize_workflow)
 
 ifo_sets = list(ifo_combos(ifo_ids.keys()))
 if analyze_singles:
-    ifo_sets += [(ifo,) for ifo in ifo_ids]
+    ifo_sets += [(ifo,) for ifo in singles_ifos]
 
 final_bg_files = {}
 # set up exclude-zerolag jobs for each ifo combination
@@ -984,7 +992,7 @@ for inj_file, tag in zip(inj_files, inj_tags, strict=True):
         inj_coinc[ordered_ifo_list] = curr_out
 
     # get sngls for injections
-    for ifo in ifo_ids:
+    for ifo in singles_ifos:
         if not analyze_singles:
             continue
         inspcomb = wf.select_files_by_ifo_combination([ifo], insps)

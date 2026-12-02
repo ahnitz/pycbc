@@ -192,8 +192,13 @@ headers.append(stat_name)
 data[0].append(f"{stat[0]:5.2f}")
 
 # Signal-glitch discrimators
-data[0].append(f"{sngl_file.rchisq[0]:5.2f}")
-data[0].append(f"{int(sngl_file.get_column('chisq_dof')[0])}")
+chisq_dof = int(sngl_file.get_column("chisq_dof")[0])
+if chisq_dof * 2 - 2 > 0:
+    data[0].append(f"{sngl_file.rchisq[0]:5.2f}")
+    data[0].append(f"{chisq_dof}")
+else:
+    data[0].append("--")
+    data[0].append("--")
 headers.append("&chi;<sup>2</sup><sub>r</sub>")
 headers.append("&chi;<sup>2</sup>&nbsp;bins")
 try:

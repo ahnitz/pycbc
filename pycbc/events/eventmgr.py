@@ -556,9 +556,13 @@ class EventManager:
             )[tid]
 
             if "chisq_dof" in self.events.dtype.names:
-                f["chisq_dof"] = self.events["chisq_dof"] / 2 + 1
+                raw_dof = self.events["chisq_dof"]
+                f["chisq_dof"] = numpy.where(raw_dof > 0, raw_dof / 2 + 1, 0)
             else:
                 f["chisq_dof"] = numpy.zeros(len(self.events))
+
+            if "is_followup" in self.events.dtype.names:
+                f["is_followup"] = self.events["is_followup"].astype(numpy.uint8)
 
             f["template_hash"] = th[tid]
 
@@ -628,6 +632,10 @@ class EventManager:
         if hasattr(self, "non_threshold_time") and self.non_threshold_time is not None:
             f["search/non_threshold_time"] = numpy.array(
                 [float(self.non_threshold_time)]
+            )
+        if hasattr(self, "followup_time") and self.followup_time is not None:
+            f["search/followup_time"] = numpy.asarray(
+                self.followup_time, dtype=numpy.float64
             )
 
         f.f.close()
@@ -907,9 +915,13 @@ class EventManagerCoherent(EventManagerMultiDetBase):
                     f["sigmasq"] = template_sigmasq[tid]
 
                 if "chisq_dof" in ifo_events.dtype.names:
-                    f["chisq_dof"] = ifo_events["chisq_dof"] / 2 + 1
+                    raw_dof = ifo_events["chisq_dof"]
+                    f["chisq_dof"] = numpy.where(raw_dof > 0, raw_dof / 2 + 1, 0)
                 else:
                     f["chisq_dof"] = numpy.zeros(len(ifo_events))
+
+                if "is_followup" in ifo_events.dtype.names:
+                    f["is_followup"] = ifo_events["is_followup"].astype(numpy.uint8)
 
                 f["template_hash"] = th[tid]
             f["search/time_slides"] = numpy.array(self.time_slides[ifo])
@@ -1202,9 +1214,13 @@ class EventManagerMultiDet(EventManagerMultiDetBase):
                 f["cont_chisq_dof"] = numpy.repeat(cont_dof, len(ifo_events))
 
                 if "chisq_dof" in ifo_events.dtype.names:
-                    f["chisq_dof"] = ifo_events["chisq_dof"] / 2 + 1
+                    raw_dof = ifo_events["chisq_dof"]
+                    f["chisq_dof"] = numpy.where(raw_dof > 0, raw_dof / 2 + 1, 0)
                 else:
                     f["chisq_dof"] = numpy.zeros(len(ifo_events))
+
+                if "is_followup" in ifo_events.dtype.names:
+                    f["is_followup"] = ifo_events["is_followup"].astype(numpy.uint8)
 
                 f["template_hash"] = th[tid]
 

@@ -425,31 +425,48 @@ def process_template(tnum):
         logger.info("No triggers in at least one ifo for template %i, skipping", tnum)
         return local_data
 
-    # Partition 3+ detector follow-up slides disjointly so additional IFOs lock to
-    # whichever detector is the follow-up target instead of pinning to fixed_ifo.
-    use_followup_partition = (
-        len(trigs.ifos) >= 3
-        and args.pivot_ifo in fup_full
-        and args.fixed_ifo in fup_full
+    # Partition 2+ detector follow-up slides disjointly so every coincidence
+    # includes at least one primary (~is_followup) trigger without overlap:
+    #   0: pivot primary, fixed/dependent unconstrained (slide * +1)
+    #   1: pivot followup, fixed primary, dependent unconstrained (slide * -1)
+    #   2+: pivot/fixed/earlier dependent followup, dep_ifo primary (slide * +1)
+    use_followup_partition = len(trigs.ifos) >= 2 and any(
+        i in fup_full for i in trigs.ifos
     )
     if use_followup_partition:
+        fup_flags = {
+            i: fup_full.get(i, numpy.zeros(len(tids_full[i]), dtype=bool))
+            for i in trigs.ifos
+        }
+        dep_ifos = [
+            i for i in trigs.ifos if i not in (args.pivot_ifo, args.fixed_ifo)
+        ]
         partitions = [
             (
                 args.pivot_ifo,
                 args.fixed_ifo,
                 1,
-                {args.pivot_ifo: ~fup_full[args.pivot_ifo]},
+                {args.pivot_ifo: ~fup_flags[args.pivot_ifo]},
             ),
             (
                 args.fixed_ifo,
                 args.pivot_ifo,
                 -1,
                 {
-                    args.fixed_ifo: ~fup_full[args.fixed_ifo],
-                    args.pivot_ifo: fup_full[args.pivot_ifo],
+                    args.fixed_ifo: ~fup_flags[args.fixed_ifo],
+                    args.pivot_ifo: fup_flags[args.pivot_ifo],
                 },
             ),
         ]
+        for idx, dep_ifo in enumerate(dep_ifos):
+            dep_mask = {
+                args.pivot_ifo: fup_flags[args.pivot_ifo],
+                args.fixed_ifo: fup_flags[args.fixed_ifo],
+                dep_ifo: ~fup_flags[dep_ifo],
+            }
+            for prev_dep in dep_ifos[:idx]:
+                dep_mask[prev_dep] = fup_flags[prev_dep]
+            partitions.append((args.pivot_ifo, args.fixed_ifo, 1, dep_mask))
     else:
         partitions = [(args.pivot_ifo, args.fixed_ifo, 1, {})]
 

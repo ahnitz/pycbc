@@ -1245,12 +1245,20 @@ class ExpFitStatistic(PhaseTDStatistic):
             analysis_time = float(coeff_file.attrs["analysis_time"])
             fbt = "fit_by_template" in coeff_file
 
-        self.fits_by_tid[ifo]["smoothed_rate_above_thresh"] /= analysis_time
-        self.fits_by_tid[ifo]["smoothed_rate_in_template"] /= analysis_time
+        norm_time = self.fits_by_tid[ifo].get("effective_time", analysis_time)
+        safe_norm = numpy.where(norm_time > 0, norm_time, 1.0)
+        for key in ("smoothed_rate_above_thresh", "smoothed_rate_in_template"):
+            self.fits_by_tid[ifo][key] = numpy.where(
+                norm_time > 0, self.fits_by_tid[ifo][key] / safe_norm, 0.0
+            )
         # The by-template fits may have been stored in the smoothed fits file
         if fbt:
-            self.fits_by_tid[ifo]["fit_by_rate_above_thresh"] /= analysis_time
-            self.fits_by_tid[ifo]["fit_by_rate_in_template"] /= analysis_time
+            fbt_time = self.fits_by_tid[ifo].get("fit_by_effective_time", norm_time)
+            safe_fbt = numpy.where(fbt_time > 0, fbt_time, 1.0)
+            for key in ("fit_by_rate_above_thresh", "fit_by_rate_in_template"):
+                self.fits_by_tid[ifo][key] = numpy.where(
+                    fbt_time > 0, self.fits_by_tid[ifo][key] / safe_fbt, 0.0
+                )
 
     def assign_fits(self, ifo):
         """
@@ -1286,6 +1294,10 @@ class ExpFitStatistic(PhaseTDStatistic):
             fits_by_tid_dict["median_sigma"] = coeff_file["median_sigma"][:][
                 tid_sort
             ].astype(float)
+        if "effective_time" in coeff_file:
+            fits_by_tid_dict["effective_time"] = coeff_file["effective_time"][:][
+                tid_sort
+            ].astype(float)
 
         # The by-template fits may have been stored in the smoothed fits file
         if "fit_by_template" in coeff_file:
@@ -1301,6 +1313,10 @@ class ExpFitStatistic(PhaseTDStatistic):
             fits_by_tid_dict["fit_by_rate_in_template"] = fbt_in_grp[
                 "count_in_template"
             ][:][tid_sort].astype(float)
+            if "effective_time" in coeff_fbt:
+                fits_by_tid_dict["fit_by_effective_time"] = coeff_fbt["effective_time"][
+                    :
+                ][tid_sort].astype(float)
 
             if self.kwargs.get("empirical_bayes_fit", False):
                 # Conjugate Gamma-Exponential / Gamma-Poisson Empirical Bayes shrinkage
@@ -1343,8 +1359,17 @@ class ExpFitStatistic(PhaseTDStatistic):
                     float
                 )
 
-        # Keep the fit threshold in fits_by_tid
+        # Keep the fit threshold and fit function in fits_by_tid
         fits_by_tid_dict["thresh"] = coeff_file.attrs["stat_threshold"]
+        fit_func = coeff_file.attrs.get("fit_function", "exponential")
+        if hasattr(fit_func, "decode"):
+            fit_func = fit_func.decode()
+        if fit_func not in ("exponential", "rayleigh"):
+            raise ValueError(
+                f"Unsupported fit_function '{fit_func}' for {ifo}-fit_coeffs; "
+                "expected 'exponential' or 'rayleigh'."
+            )
+        fits_by_tid_dict["fit_function"] = fit_func
 
         coeff_file.close()
 
@@ -1576,22 +1601,38 @@ class ExpFitStatistic(PhaseTDStatistic):
             # this is a numpy array
             self.curr_tnum = trigs["template_id"]
 
+        try:
+            ifo = trigs.ifo
+        except AttributeError:
+            ifo = trigs.get("ifo", None)
+            if ifo is None:
+                ifo = self.ifos[0]
+
+        fit_func = self.fits_by_tid[ifo]["fit_function"]
         alphai, ratei, thresh = self.find_fits(trigs)
         sngl_stat = self.get_sngl_ranking(trigs)
-        lognoisel = (
-            -alphai * (sngl_stat - thresh) + numpy.log(alphai) + numpy.log(ratei)
-        )
-
-        if not numpy.isinf(self.alphabelow):
-            # Above the threshold we use the usual fit coefficient (alphai)
-            # below threshold use specified alphabelow
-            bt = sngl_stat < thresh
-            lognoiselbt = (
-                -self.alphabelow * (sngl_stat - thresh)
-                + numpy.log(self.alphabelow)
+        if fit_func == "rayleigh":
+            safe_stat = numpy.maximum(sngl_stat, 1e-6)
+            lognoisel = (
+                -0.5 * alphai * (sngl_stat**2 - thresh**2)
+                + numpy.log(alphai * safe_stat)
                 + numpy.log(ratei)
             )
-            lognoisel[bt] = lognoiselbt[bt]
+        else:
+            lognoisel = (
+                -alphai * (sngl_stat - thresh) + numpy.log(alphai) + numpy.log(ratei)
+            )
+
+            if not numpy.isinf(self.alphabelow):
+                # Above the threshold we use the usual fit coefficient (alphai)
+                # below threshold use specified alphabelow
+                bt = sngl_stat < thresh
+                lognoiselbt = (
+                    -self.alphabelow * (sngl_stat - thresh)
+                    + numpy.log(self.alphabelow)
+                    + numpy.log(ratei)
+                )
+                lognoisel[bt] = lognoiselbt[bt]
 
         return numpy.array(lognoisel, ndmin=1, dtype=numpy.float32)
 

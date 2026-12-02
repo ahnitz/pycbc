@@ -48,6 +48,7 @@ def _run_top_worker(top_idx):
         time.perf_counter() - t0,
         triggers,
         followup,
+        _WORKER_CONTROL._followup_time,
     )
 
 
@@ -191,6 +192,7 @@ class MatchedFilterRatioControl:
             for ifo in self.primary_ifos
             for st in self.segments[ifo]
         )
+        self.followup_time = dict.fromkeys(self.instruments)
         self._last_template_count = 0
 
         # Verify that the bank's FIR tap sample rate is an integer multiple of data rate
@@ -491,6 +493,14 @@ class MatchedFilterRatioControl:
         """
         triggers = {ifo: collections.defaultdict(list) for ifo in self.instruments}
         has_followup = dict.fromkeys(self.instruments, 0)
+        self.followup_time = {
+            ifo: (
+                np.zeros(len(self.bank.table), dtype=np.float64)
+                if (ifo in self.followup_only_ifos and self.do_followup)
+                else None
+            )
+            for ifo in self.instruments
+        }
         if not self.primary_ifos:
             return triggers, has_followup
 
@@ -514,6 +524,7 @@ class MatchedFilterRatioControl:
                 round_elapsed,
                 worker_trigs,
                 worker_followup,
+                worker_fup_time,
             ) in enumerate(results_iter, start=1):
                 completed_templates += num_templates
                 program_elapsed = max(time.time() - start_time, 1e-9)
@@ -541,6 +552,11 @@ class MatchedFilterRatioControl:
                         if len(arr) > 0:
                             triggers[ifo][col].append(arr)
                     has_followup[ifo] += worker_followup[ifo]
+                for ifo, gid_map in worker_fup_time.items():
+                    arr = self.followup_time[ifo]
+                    if arr is not None:
+                        for gid, dur in gid_map.items():
+                            arr[gid] += dur
 
         if n_workers > 1:
             global _WORKER_CONTROL
@@ -582,6 +598,7 @@ class MatchedFilterRatioControl:
                         time.perf_counter() - t0,
                         worker_trigs,
                         worker_followup,
+                        self._followup_time,
                     )
 
             _collect(_serial_results())
@@ -604,6 +621,7 @@ class MatchedFilterRatioControl:
             ifo: collections.defaultdict(list) for ifo in self.instruments
         }
         self._followup = dict.fromkeys(self.instruments, 0)
+        self._followup_time = {ifo: {} for ifo in self.followup_only_ifos}
 
         if not self.primary_ifos:
             return {ifo: {} for ifo in self.instruments}, self._followup
@@ -983,6 +1001,7 @@ class MatchedFilterRatioControl:
                     if is_fup_only
                     else None
                 )
+                fine_indices = self._groups[cid][0] if is_fup_only else None
                 profile_b = (
                     self.search._call_profile(self.root, ifo_b) if is_fup_only else None
                 )
@@ -1009,6 +1028,11 @@ class MatchedFilterRatioControl:
                         self._followup[ifo_b] += 1
                         if is_fup_only:
                             idx_local = int(local_id)
+                            gid = int(fine_indices[idx_local])
+                            self._followup_time[ifo_b][gid] = (
+                                self._followup_time[ifo_b].get(gid, 0.0)
+                                + (stop - start) * dt_b
+                            )
                             pad = max(
                                 int(leaf_bank.get_block_length(idx_local)),
                                 int(leaf_bank.effective_data_counts[idx_local]),

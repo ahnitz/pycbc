@@ -300,6 +300,16 @@ def get_snr(trigs, **kwargs):  # pylint:disable=unused-argument
     return np.array(trigs["snr"][:], ndmin=1, dtype=np.float32)
 
 
+def _reduced_power_chisq(trigs):
+    """Return reduced power chi-squared, defaulting to 1.0 when chisq_dof <= 1."""
+    dof = 2.0 * np.asarray(trigs["chisq_dof"][:], dtype=np.float64) - 2.0
+    return np.where(
+        dof > 0.0,
+        np.asarray(trigs["chisq"][:], dtype=np.float64) / np.maximum(dof, 1.0),
+        1.0,
+    )
+
+
 def get_newsnr(trigs, **kwargs):
     """
     Calculate newsnr ('reweighted SNR') for a trigs/dictionary object
@@ -316,8 +326,7 @@ def get_newsnr(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
-    nsnr = newsnr(trigs["snr"][:], trigs["chisq"][:] / dof, **kwargs)
+    nsnr = newsnr(trigs["snr"][:], _reduced_power_chisq(trigs), **kwargs)
     return np.array(nsnr, ndmin=1, dtype=np.float32)
 
 
@@ -337,9 +346,8 @@ def get_newsnr_sgveto(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
     nsnr_sg = newsnr_sgveto(
-        trigs["snr"][:], trigs["chisq"][:] / dof, trigs["sg_chisq"][:], **kwargs
+        trigs["snr"][:], _reduced_power_chisq(trigs), trigs["sg_chisq"][:], **kwargs
     )
     return np.array(nsnr_sg, ndmin=1, dtype=np.float32)
 
@@ -361,10 +369,9 @@ def get_newsnr_sgveto_psdvar(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
     nsnr_sg_psd = newsnr_sgveto_psdvar(
         trigs["snr"][:],
-        trigs["chisq"][:] / dof,
+        _reduced_power_chisq(trigs),
         trigs["sg_chisq"][:],
         trigs["psd_var_val"][:],
         **kwargs,
@@ -389,10 +396,9 @@ def get_newsnr_sgveto_psdvar_threshold(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
     nsnr_sg_psdt = newsnr_sgveto_psdvar_threshold(
         trigs["snr"][:],
-        trigs["chisq"][:] / dof,
+        _reduced_power_chisq(trigs),
         trigs["sg_chisq"][:],
         trigs["psd_var_val"][:],
         **kwargs,
@@ -417,10 +423,9 @@ def get_newsnr_sgveto_psdvar_scaled(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
     nsnr_sg_psdscale = newsnr_sgveto_psdvar_scaled(
         trigs["snr"][:],
-        trigs["chisq"][:] / dof,
+        _reduced_power_chisq(trigs),
         trigs["sg_chisq"][:],
         trigs["psd_var_val"][:],
         **kwargs,
@@ -446,10 +451,9 @@ def get_newsnr_sgveto_psdvar_scaled_threshold(trigs, **kwargs):
         Array of newsnr values
 
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
     nsnr_sg_psdt = newsnr_sgveto_psdvar_scaled_threshold(
         trigs["snr"][:],
-        trigs["chisq"][:] / dof,
+        _reduced_power_chisq(trigs),
         trigs["sg_chisq"][:],
         trigs["psd_var_val"][:],
         **kwargs,
@@ -472,8 +476,7 @@ def get_newsnr_sgveto_autochisq(trigs, **kwargs):
     numpy.ndarray
         Array of re-weighted SNR values.
     """
-    dof = 2.0 * trigs["chisq_dof"][:] - 2.0
-    red_brchisq = trigs["chisq"][:] / dof
+    red_brchisq = _reduced_power_chisq(trigs)
     auto_dof = trigs["cont_chisq_dof"][:]
     red_autochisq = np.where(
         auto_dof > 0, trigs["cont_chisq"][:] / np.maximum(auto_dof, 1), 1.0

@@ -39,7 +39,9 @@ def dist(i1, i2, parvals, smoothing_width):
     return dsq**0.5
 
 
-def smooth_templates(nabove, invalphan, ntotal, template_idx, weights=None):
+def smooth_templates(
+    nabove, invalphan, ntotal, template_idx, weights=None, eff_time=None
+):
     """
     Find the smoothed values according to the specified templates,
     weighted appropriately.
@@ -59,19 +61,18 @@ def smooth_templates(nabove, invalphan, ntotal, template_idx, weights=None):
         below threshold
     template_idx: ndarray of ints
         The indices of the templates to be used for the smoothing
-
-    Optional Parameters
-    -------------------
-    weights: ndarray
-        Weighting factor to apply to the templates specified by template_idx
-        If None, then numpy.average will revert to numpy.mean
+    weights: ndarray, optional
+        Weighting factor to apply to the templates specified by template_idx.
+        If None, then numpy.average will revert to numpy.mean.
+    eff_time: ndarray, optional
+        Per-template effective search time in seconds. When provided, its
+        weighted average is returned as a fourth tuple element.
 
     Returns
     -------
-    tuple: 3 floats
-        First float: the smoothed count above threshold value
-        Second float: the smoothed fit coefficient (alpha) value
-        Third float: the smoothed total count in template value
+    tuple
+        ``(smoothed_nabove, smoothed_alpha, smoothed_ntotal)`` or, when
+        ``eff_time`` is given, ``(..., smoothed_eff_time)``.
 
     """
     nabove_t_smoothed = numpy.average(nabove[template_idx], weights=weights)
@@ -80,6 +81,14 @@ def smooth_templates(nabove, invalphan, ntotal, template_idx, weights=None):
 
     with numpy.errstate(divide="ignore", invalid="ignore"):
         alpha_smoothed = nabove_t_smoothed / invalphan_mean
+    if eff_time is not None:
+        eff_time_smoothed = numpy.average(eff_time[template_idx], weights=weights)
+        return (
+            nabove_t_smoothed,
+            alpha_smoothed,
+            ntotal_t_smoothed,
+            eff_time_smoothed,
+        )
     return (
         nabove_t_smoothed,
         alpha_smoothed,
@@ -87,13 +96,15 @@ def smooth_templates(nabove, invalphan, ntotal, template_idx, weights=None):
     )
 
 
-def smooth_tophat(nabove, invalphan, ntotal, dists):
+def smooth_tophat(nabove, invalphan, ntotal, dists, eff_time=None):
     """
     Smooth templates using a tophat function with templates within unit
     dists
     """
     idx_within_area = numpy.flatnonzero(dists < 1.0)
-    return smooth_templates(nabove, invalphan, ntotal, idx_within_area)
+    return smooth_templates(
+        nabove, invalphan, ntotal, idx_within_area, eff_time=eff_time
+    )
 
 
 # This is the default number of triggers required for n_closest smoothing
@@ -101,7 +112,12 @@ _default_total_trigs = 500
 
 
 def smooth_n_closest(
-    nabove, invalphan, ntotal, dists, total_trigs=_default_total_trigs
+    nabove,
+    invalphan,
+    ntotal,
+    dists,
+    total_trigs=_default_total_trigs,
+    eff_time=None,
 ):
     """
     Smooth templates according to the closest N templates
@@ -124,17 +140,19 @@ def smooth_n_closest(
         total_trigs,
     )
     idx_to_smooth = dist_sort[:templates_required]
-    return smooth_templates(nabove, invalphan, ntotal, idx_to_smooth)
+    return smooth_templates(nabove, invalphan, ntotal, idx_to_smooth, eff_time=eff_time)
 
 
-def smooth_distance_weighted(nabove, invalphan, ntotal, dists):
+def smooth_distance_weighted(nabove, invalphan, ntotal, dists, eff_time=None):
     """
     Smooth templates weighted according to dists in a unit-width normal
     distribution, truncated at three sigma
     """
     idx_within_area = dists < 3.0
     weights = norm.pdf(dists[idx_within_area])
-    return smooth_templates(nabove, invalphan, ntotal, idx_within_area, weights=weights)
+    return smooth_templates(
+        nabove, invalphan, ntotal, idx_within_area, weights=weights, eff_time=eff_time
+    )
 
 
 _smooth_dist_func = {
@@ -144,7 +162,7 @@ _smooth_dist_func = {
 }
 
 
-def smooth(nabove, invalphan, ntotal, dists, smoothing_method, **kwargs):
+def smooth(nabove, invalphan, ntotal, dists, smoothing_method, eff_time=None, **kwargs):
     """
     Wrapper for smoothing according to a function defined by smoothing_method
 
@@ -155,7 +173,7 @@ def smooth(nabove, invalphan, ntotal, dists, smoothing_method, **kwargs):
     template of interest
     """
     return _smooth_dist_func[smoothing_method](
-        nabove, invalphan, ntotal, dists, **kwargs
+        nabove, invalphan, ntotal, dists, eff_time=eff_time, **kwargs
     )
 
 
@@ -318,13 +336,14 @@ nabove = numpy.array([], dtype=int)
 ntotal = numpy.array([], dtype=int)
 alpha = numpy.array([], dtype=float)
 median_sigma = numpy.array([], dtype=float)
+eff_time = None
 
 logger.info("Loading input template fits")
 
 # Check on fit files having the same number of templates, as expected if
 # they use the same bank
 num_templates = None
-for filename in args.template_fit_file:
+for file_idx, filename in enumerate(args.template_fit_file):
     with HFile(filename, "r") as fits:
         if num_templates is None:
             num_templates = fits["template_id"].size
@@ -367,6 +386,19 @@ for filename in args.template_fit_file:
         nabove = numpy.concatenate((nabove, fits["count_above_thresh"][:]))
         ntotal = numpy.concatenate((ntotal, fits["count_in_template"][:]))
         alpha = numpy.concatenate((alpha, fits["fit_coeff"][:]))
+        if "effective_time" in fits:
+            if file_idx > 0 and eff_time is None:
+                raise RuntimeError(
+                    f"Input file {filename} has effective_time but previous files do not."
+                )
+            file_eff = fits["effective_time"][:]
+            eff_time = (
+                file_eff if eff_time is None else numpy.concatenate((eff_time, file_eff))
+            )
+        elif eff_time is not None:
+            raise RuntimeError(
+                f"Input file {filename} is missing effective_time present in previous files."
+            )
         try:
             median_sigma = numpy.concatenate((median_sigma, fits["median_sigma"][:]))
         except KeyError:
@@ -393,28 +425,34 @@ if len(args.template_fit_file) > 1:
     # sort into template_id order
     tidsort = tid.argsort()
 
-    # For each unique template id, find the range of identical template ids
+    # For each unique template id, find the range [left, right) of identical ids
     left = numpy.searchsorted(tid[tidsort], tid_unique, side="left")
-    right = numpy.searchsorted(tid[tidsort], tid_unique, side="right") - 1
+    right = numpy.searchsorted(tid[tidsort], tid_unique, side="right")
 
-    # Precompute the sums so we can quickly look up differences
-    nasum = nabove[tidsort].cumsum()
-    invsum = invalphan[tidsort].cumsum()
-    ntsum = ntotal[tidsort].cumsum()
+    # Precompute zero-prepended cumulative sums so boundary elements are included
+    nasum = numpy.concatenate(([0.0], nabove[tidsort].cumsum()))
+    invsum = numpy.concatenate(([0.0], invalphan[tidsort].cumsum()))
+    ntsum = numpy.concatenate(([0.0], ntotal[tidsort].cumsum()))
     num = right - left
 
     tid = tid_unique
     nabove = (nasum[right] - nasum[left]) / num
     invalphan = (invsum[right] - invsum[left]) / num
     ntotal = (ntsum[right] - ntsum[left]) / num
+    if eff_time is not None:
+        etsum = numpy.concatenate(([0.0], eff_time[tidsort].cumsum()))
+        eff_time = (etsum[right] - etsum[left]) / num
     if median_sigma is not None:
         # Median sigma is a special one - we need to make sure that
         # we do not mess things up when nan values are given, so we
         # can't use the special cumsum fast option
-        median_sigma = [
-            numpy.nanmean(median_sigma[tidsort[start:end]])
-            for start, end in zip(left, right, strict=True)
-        ]
+        median_sigma = numpy.array(
+            [
+                numpy.nanmean(median_sigma[tidsort[start:end]])
+                for start, end in zip(left, right, strict=True)
+            ],
+            dtype=float,
+        )
 
 if args.output_fits_by_template:
     # Store fit_by_template values for output file
@@ -432,6 +470,8 @@ if args.output_fits_by_template:
         alpha = nabove / invalphan
     alpha[nabove == 0] = -100
     fbt_dict["fit_coeff"] = alpha
+    if eff_time is not None:
+        fbt_dict["effective_time"] = eff_time
 
 n_required = kwarg_dict.get("total_trigs", _default_total_trigs)
 if args.smoothing_method == "n_closest" and n_required > nabove.sum():
@@ -469,7 +509,7 @@ rang = numpy.arange(0, num_templates)
 # smoothed_vals[:,0] is the number of triggers above the fit threshold
 # smoothed_vals[:,1] is the fit coefficient 'alpha'
 # smoothed_vals[:,2] is the total number of triggers in the template
-smoothed_vals = numpy.zeros((num_templates, 3))
+smoothed_vals = numpy.zeros((num_templates, 4 if eff_time is not None else 3))
 
 # Handle the one-dimensional case of tophat smoothing separately
 # as it is easier to optimize computational performance.
@@ -481,17 +521,17 @@ if len(parvals) == 1 and args.smoothing_method == "smooth_tophat":
     nabove_sort = nabove[sort]
     invalphan_sort = invalphan[sort]
 
-    # For each template, find the range of nearby templates which fall within
-    # the chosen window.
-    left = numpy.searchsorted(parvals_0, parvals[0] - args.smoothing_width[0])
-    right = numpy.searchsorted(parvals_0, parvals[0] + args.smoothing_width[0]) - 1
+    # For each template, find the range [left, right) falling within the window
+    left = numpy.searchsorted(parvals_0, parvals[0] - args.smoothing_width[0], side="left")
+    right = numpy.searchsorted(
+        parvals_0, parvals[0] + args.smoothing_width[0], side="right"
+    )
 
     del parvals_0
-    # Precompute the sums so we can quickly look up differences between
-    # templates
-    nasum = nabove_sort.cumsum()
-    invsum = invalphan_sort.cumsum()
-    ntsum = ntotal_sort.cumsum()
+    # Precompute zero-prepended cumulative sums so boundary templates are included
+    nasum = numpy.concatenate(([0.0], nabove_sort.cumsum()))
+    invsum = numpy.concatenate(([0.0], invalphan_sort.cumsum()))
+    ntsum = numpy.concatenate(([0.0], ntotal_sort.cumsum()))
     num = right - left
 
     logger.info("Smoothing ...")
@@ -500,6 +540,9 @@ if len(parvals) == 1 and args.smoothing_method == "smooth_tophat":
         invmean = (invsum[right] - invsum[left]) / num
         smoothed_vals[:, 1] = smoothed_vals[:, 0] / invmean
         smoothed_vals[:, 2] = (ntsum[right] - ntsum[left]) / num
+        if eff_time is not None:
+            etsum = numpy.concatenate(([0.0], eff_time[sort].cumsum()))
+            smoothed_vals[:, 3] = (etsum[right] - etsum[left]) / num
 
 elif numpy.isfinite(_smooth_cut[args.smoothing_method]):
     c = _smooth_cut[args.smoothing_method]
@@ -534,6 +577,7 @@ elif numpy.isfinite(_smooth_cut[args.smoothing_method]):
     nabove_sort = nabove[par_sort]
     invalphan_sort = invalphan[par_sort]
     ntotal_sort = ntotal[par_sort]
+    eff_time_sort = eff_time[par_sort] if eff_time is not None else None
     slices = [slice(start, end) for start, end in zip(lefts, rights, strict=True)]
     for i in rang:
         report_percentage(i, num_templates)
@@ -546,6 +590,7 @@ elif numpy.isfinite(_smooth_cut[args.smoothing_method]):
             ntotal_sort[slc],
             d,
             args.smoothing_method,
+            eff_time=eff_time_sort[slc] if eff_time_sort is not None else None,
             **kwarg_dict,
         )
 
@@ -560,7 +605,13 @@ else:
         report_percentage(i, num_templates)
         d = dist(i, rang, parvals, args.smoothing_width)
         smoothed_vals[i, :] = smooth(
-            nabove, invalphan, ntotal, d, args.smoothing_method, **kwarg_dict
+            nabove,
+            invalphan,
+            ntotal,
+            d,
+            args.smoothing_method,
+            eff_time=eff_time,
+            **kwarg_dict,
         )
 
 # Fall back to nearest templates with triggers when a truncated window is empty
@@ -570,6 +621,8 @@ invalid_fit = (
     | (~numpy.isfinite(smoothed_vals[:, 1]))
     | (smoothed_vals[:, 1] <= 0.0)
 )
+if eff_time is not None:
+    invalid_fit |= (~numpy.isfinite(smoothed_vals[:, 3])) | (smoothed_vals[:, 3] <= 0.0)
 if numpy.any(invalid_fit) and nabove.sum() > 0.0 and numpy.any(invalphan > 0.0):
     fallback_trigs = max(1, min(int(numpy.floor(nabove.sum())), 10))
     logger.warning(
@@ -581,7 +634,12 @@ if numpy.any(invalid_fit) and nabove.sum() > 0.0 and numpy.any(invalphan > 0.0):
     for idx in numpy.flatnonzero(invalid_fit):
         d_all = dist(idx, rang, parvals, args.smoothing_width)
         smoothed_vals[idx, :] = smooth_n_closest(
-            nabove, invalphan, ntotal, d_all, total_trigs=fallback_trigs
+            nabove,
+            invalphan,
+            ntotal,
+            d_all,
+            total_trigs=fallback_trigs,
+            eff_time=eff_time,
         )
 
 logger.info("Writing output")
@@ -590,12 +648,15 @@ outfile["template_id"] = tid
 outfile["count_above_thresh"] = smoothed_vals[:, 0]
 outfile["fit_coeff"] = smoothed_vals[:, 1]
 outfile["count_in_template"] = smoothed_vals[:, 2]
+if eff_time is not None:
+    outfile["effective_time"] = smoothed_vals[:, 3]
+    analysis_time = float(numpy.mean(smoothed_vals[:, 3])) if num_templates else 0.0
 if median_sigma is not None:
     nan_mask = numpy.isnan(median_sigma)
     if numpy.any(nan_mask) and not numpy.all(nan_mask):
         order_p = numpy.argsort(parvals[0])
         valid_p = ~nan_mask[order_p]
-        median_sigma = median_sigma.copy()
+        median_sigma = numpy.array(median_sigma, dtype=float, copy=True)
         median_sigma[nan_mask] = numpy.interp(
             parvals[0][nan_mask],
             parvals[0][order_p][valid_p],

@@ -1040,7 +1040,8 @@ class SingleDetTriggers:
 
     @property
     def rchisq(self):
-        return self.get_column("chisq") / (self.get_column("chisq_dof") * 2 - 2)
+        dof = self.get_column("chisq_dof") * 2 - 2
+        return np.where(dof > 0, self.get_column("chisq") / np.maximum(dof, 1), 1.0)
 
     @property
     def psd_var_val(self):
@@ -1371,7 +1372,7 @@ class ForegroundTriggers:
                     elif name == "chisq":
                         # Use reduced chisquared to be consistent with Live
                         dof = 2.0 * sngl_col_vals["chisq_dof"][ifo][0][idx] - 2.0
-                        sngl.chisq = val / dof
+                        sngl.chisq = val / dof if dof > 0 else 0.0
                     else:
                         setattr(sngl, name, val)
                 for name in bank_col_names:
@@ -1475,8 +1476,9 @@ class ForegroundTriggers:
             chisq_vals = chisq_vals_valid[ifo][0]
             chisq_valid = chisq_vals_valid[ifo][1]
             chisq_dof_vals = chisq_dof_vals_valid[ifo][0]
-            rchisq = chisq_vals / (2.0 * chisq_dof_vals - 2.0)
-            rchisq[np.logical_not(chisq_valid)] = -1.0
+            dof = 2.0 * chisq_dof_vals - 2.0
+            rchisq = chisq_vals / np.where(dof > 0, dof, 1.0)
+            rchisq[np.logical_not(chisq_valid) | (dof <= 0)] = -1.0
             ofd[ifo + "_chisq"] = rchisq
 
         # Single-detector fields
@@ -1715,10 +1717,12 @@ def get_chisq_from_file_choice(hdfile, chisq_choice):
         "max_bank_cont_trad",
     ]:
         trad_chisq = hdfile["chisq"][:]
-        # We now need to handle the case where chisq is not actually calculated
-        # 0 is used as a sentinel value
+        # 0 (or <= 1) indicates traditional chisq was not evaluated
         trad_chisq_dof = hdfile["chisq_dof"][:]
-        red_trad_chisq = trad_chisq / (trad_chisq_dof * 2 - 2)
+        trad_dof = trad_chisq_dof * 2 - 2
+        red_trad_chisq = np.where(
+            trad_dof > 0, trad_chisq / np.maximum(trad_dof, 1), 1.0
+        )
     if chisq_choice in ["cont", "max_cont_trad", "max_bank_cont", "max_bank_cont_trad"]:
         cont_chisq = hdfile["cont_chisq"][:]
         cont_chisq_dof = hdfile["cont_chisq_dof"][:]

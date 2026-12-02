@@ -198,6 +198,8 @@ threshes = np.array(threshes)[threshorder]
 factors = np.array(factors)[threshorder]
 
 
+has_is_followup = "is_followup" in trigf[ifo]
+
 for i, tnum in enumerate(template_ids):
     if i % 1000 == 0:
         logger.info(
@@ -216,6 +218,9 @@ for i, tnum in enumerate(template_ids):
     trigger_keep_ids = cuts.apply_trigger_cuts(
         trigs, trigger_cut_dict, statistic=rank_method
     )
+    if has_is_followup and trigger_keep_ids.size > 0:
+        is_fup = np.asarray(trigs["is_followup"][:], dtype=bool)
+        trigger_keep_ids = trigger_keep_ids[~is_fup[trigger_keep_ids]]
     tids_full = tids_uncut[trigger_keep_ids]
     logger.debug("%s:%s", tnum, len(tids_uncut))
     if len(tids_full) < len(tids_uncut):

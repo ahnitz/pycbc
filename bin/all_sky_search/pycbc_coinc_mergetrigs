@@ -20,12 +20,14 @@ def changes(arr):
     return numpy.unique(edges)
 
 
-def collect(key, files):
+def collect(key, files, dtype=numpy.int64):
     data = []
     for fname in files:
         with HFile(fname, "r") as fin:
             if key in fin:
                 data += [fin[key][:]]
+    if not data:
+        return numpy.empty(0, dtype=dtype)
     return numpy.concatenate(data)
 
 
@@ -116,6 +118,7 @@ for ifo in ifos:
     ends = numpy.array([], dtype=numpy.float64)
     non_thresh_dur = 0.0
     has_non_thresh = False
+    followup_time = None
 
     gating = {}
     for filename in args.trigger_files:
@@ -141,6 +144,11 @@ for ifo in ifos:
                     numpy.max(numpy.asarray(ifo_data["search/non_threshold_time"]))
                 )
                 non_thresh_dur = max(non_thresh_dur, val)
+            if "followup_time" in ifo_data["search"]:
+                ft_arr = numpy.asarray(
+                    ifo_data["search/followup_time"][:], dtype=numpy.float64
+                )
+                followup_time = ft_arr if followup_time is None else followup_time + ft_arr
 
             if "gating" in ifo_data:
                 gating_keys = []
@@ -170,6 +178,8 @@ for ifo in ifos:
         f[f"{ifo}/search/run_time"] = rtime
     if has_non_thresh:
         f[f"{ifo}/search/non_threshold_time"] = numpy.array([float(non_thresh_dur)])
+    if followup_time is not None:
+        f[f"{ifo}/search/followup_time"] = followup_time
 
     for gk, gv in gating.items():
         f[ifo + "/gating/" + gk] = gv

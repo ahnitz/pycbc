@@ -932,6 +932,10 @@ class TestMatchedFilterRatio(unittest.TestCase):
 
             self.assertGreater(fup_fo["V1"], 0)
             self.assertEqual(fup_fo["V1"], fup_full["V1"])
+            self.assertIsNotNone(ctrl_fup_only.followup_time["V1"])
+            self.assertGreater(float(np.sum(ctrl_fup_only.followup_time["V1"])), 0.0)
+            self.assertIsNone(ctrl_fup_only.followup_time["H1"])
+            self.assertIsNone(ctrl_full.followup_time["V1"])
             self.assertTrue(np.all(trigs_fo["V1"]["is_followup"]))
             v_fo = trigs_fo["V1"]
             v_fu = trigs_full["V1"]

@@ -213,7 +213,9 @@ for ifo in files:
     d = files[ifo]
     i = idx[ifo]
     tid = d["template_id"][i]
-    rchisq = d["chisq"][i] / (d["chisq_dof"][i] * 2 - 2)
+    chisq_dof = int(d["chisq_dof"][i])
+    chisq_denom = chisq_dof * 2 - 2
+    rchisq = d["chisq"][i] / chisq_denom if chisq_denom > 0 else None
     mchirp = (
         pycbc.pnutils.mass1_mass2_to_mchirp_eta(bank["mass1"][tid], bank["mass2"][tid])
     )[0]
@@ -264,8 +266,12 @@ for ifo in files:
     headers.append("&rho;")
     headers.append("Phase")
     # Signal-glitch discrimators
-    data[-1].append(f"{rchisq:5.2f}")
-    data[-1].append(f"{int(d['chisq_dof'][i])}")
+    if rchisq is not None:
+        data[-1].append(f"{rchisq:5.2f}")
+        data[-1].append(f"{chisq_dof}")
+    else:
+        data[-1].append("--")
+        data[-1].append("--")
     headers.append("&chi;<sup>2</sup><sub>r</sub>")
     headers.append("&chi;<sup>2</sup>&nbsp;bins")
     try:

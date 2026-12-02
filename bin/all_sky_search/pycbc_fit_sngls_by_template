@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 #### DEFINITIONS AND FUNCTIONS ####
 
 
-def get_stat(args, trigs, threshold):
+def get_stat(args, trigs, threshold, followup_only=False):
     """
     Select the triggers and calculate the single detector statistic.
 
@@ -44,6 +44,10 @@ def get_stat(args, trigs, threshold):
         The dictionary of single detector trigger data.
     threshold: float
         The statistic threshold value for selecting triggers.
+    followup_only: bool, optional
+        If True, select only follow-up triggers (``is_followup != 0``);
+        otherwise select primary triggers (``is_followup == 0``) when
+        ``is_followup`` is present (default: False).
 
     Returns
     -------
@@ -67,31 +71,46 @@ def get_stat(args, trigs, threshold):
 
         # read and format chunk of data so it can be read by key
         # as the stat classes expect.
-        chunk = {k: trigs[k][s:e] for k in trigs if len(trigs[k]) == size}
+        chunk = {
+            k: trigs[k][s:e]
+            for k in trigs
+            if hasattr(trigs[k], "shape") and len(trigs[k]) == size
+        }
         trigger_keep_bool = np.zeros(e - s, dtype=bool)
+        local_idx = np.arange(e - s)
 
-        if len(trigger_cut_dict) > 0:
+        if "is_followup" in chunk:
+            fup_mask = (
+                chunk["is_followup"] != 0
+                if followup_only
+                else chunk["is_followup"] == 0
+            )
+            local_idx = local_idx[fup_mask]
+            chunk = {k: arr[fup_mask] for k, arr in chunk.items()}
+
+        if len(trigger_cut_dict) > 0 and len(local_idx) > 0:
             # Apply trigger cuts
             trigger_keep_ids = cuts.apply_trigger_cuts(chunk, trigger_cut_dict)
+            local_idx = local_idx[trigger_keep_ids]
             chunk = {k: arr[trigger_keep_ids] for k, arr in chunk.items()}
 
-        rank_method = statsmod.get_statistic_from_opts(args, [args.ifo])
-        chunk_stat = rank_method.get_sngl_ranking(chunk)
+        if len(local_idx) > 0:
+            rank_method = statsmod.get_statistic_from_opts(args, [args.ifo])
+            chunk_stat = rank_method.get_sngl_ranking(chunk)
 
-        above = chunk_stat >= threshold
-        stat.append(chunk_stat[above])
-
-        if len(trigger_cut_dict) > 0:
-            trigger_keep_bool[trigger_keep_ids[above]] = True
-        else:
-            trigger_keep_bool[above] = True
+            above = chunk_stat >= threshold
+            stat.append(chunk_stat[above])
+            trigger_keep_bool[local_idx[above]] = True
 
         select.append(trigger_keep_bool)
         s += chunk_size
 
-    # Return boolean area that selects the triggers above threshold
+    # Return boolean array that selects the triggers above threshold
     # along with the stat values above threshold
-    return np.concatenate(select), np.concatenate(stat)
+    return (
+        np.concatenate(select) if select else np.empty(0, dtype=bool),
+        np.concatenate(stat) if stat else np.empty(0, dtype=np.float32),
+    )
 
 
 #### MAIN ####
@@ -241,18 +260,37 @@ tb_hashorder = tb[hash_sort]
 # reorder template IDs in parallel to the boundary values
 tid_hashorder = tid[hash_sort]
 
-# Calculate the differences between the boundary indices to get the
-# number in each template
-# adding on total number at the end to get number in the last template
 total_number = len(trigf[args.ifo + "/template_id"])
-count_in_template_hashorder = np.diff(np.append(tb_hashorder, total_number))
-# re-reorder values from hash order to tid order
-tid_sort = np.argsort(tid_hashorder)
-count_in_template = count_in_template_hashorder[tid_sort]
+has_followup_time = (
+    "search" in trigf[args.ifo] and "followup_time" in trigf[args.ifo]["search"]
+)
+
+if "is_followup" in trigf[args.ifo]:
+    count_in_template = np.zeros(len(tb), dtype=np.int64)
+    chunk_size = 2**23
+    tids_dset = trigf[f"{args.ifo}/template_id"]
+    fup_dset = trigf[f"{args.ifo}/is_followup"]
+    for s in range(0, total_number, chunk_size):
+        e = min(s + chunk_size, total_number)
+        fup_chunk = fup_dset[s:e]
+        sel = fup_chunk != 0 if has_followup_time else fup_chunk == 0
+        if np.any(sel):
+            count_in_template += np.bincount(
+                tids_dset[s:e][sel], minlength=len(tb)
+            )
+else:
+    # Calculate the differences between the boundary indices to get the
+    # number in each template, adding total number at the end for the last template
+    count_in_template_hashorder = np.diff(np.append(tb_hashorder, total_number))
+    # re-reorder values from hash order to tid order
+    tid_sort = np.argsort(tid_hashorder)
+    count_in_template = count_in_template_hashorder[tid_sort]
 
 # get the stat values
 logger.info("Calculating stat values")
-abovethresh, stat = get_stat(args, trigf[args.ifo], args.stat_threshold)
+abovethresh, stat = get_stat(
+    args, trigf[args.ifo], args.stat_threshold, followup_only=has_followup_time
+)
 logger.info("%i trigs left after thresholding", len(stat))
 
 tid = trigf[args.ifo + "/template_id"][abovethresh]
@@ -272,6 +310,7 @@ if args.save_trig_param:
 segment_starts = sorted(set(trigf[f"{args.ifo}/search/start_time"][:]))
 segment_ends = sorted(set(trigf[f"{args.ifo}/search/end_time"][:]))
 all_segments = events.veto.start_end_to_segments(segment_starts, segment_ends)
+raw_seg_time = abs(all_segments)
 
 # now do vetoing
 for veto_file, veto_segment_name in zip(
@@ -475,6 +514,16 @@ if args.save_trig_param:
     outfile.create_dataset("template_param", data=tpars)
 outfile.create_dataset("count_in_template", data=counts_total)
 outfile.create_dataset("median_sigma", data=median_sigma)
+if has_followup_time:
+    veto_frac = (total_time / raw_seg_time) if raw_seg_time > 0 else 0.0
+    followup_time = (
+        np.asarray(trigf[f"{args.ifo}/search/followup_time"][tmin:tmax], dtype=np.float64)
+        * veto_frac
+    )
+    outfile.create_dataset("effective_time", data=followup_time)
+    out_analysis_time = float(np.mean(followup_time)) if len(followup_time) else 0.0
+else:
+    out_analysis_time = total_time
 # Add some metadata
 outfile.attrs.create("ifo", data=args.ifo.encode())
 outfile.attrs.create("fit_function", data=args.fit_function.encode())
@@ -482,7 +531,7 @@ outfile.attrs.create("sngl_stat", data=args.sngl_ranking)
 if args.save_trig_param:
     outfile.attrs.create("save_trig_param", data=args.save_trig_param.encode())
 outfile.attrs.create("stat_threshold", data=args.stat_threshold)
-outfile.attrs.create("analysis_time", data=total_time)
+outfile.attrs.create("analysis_time", data=out_analysis_time)
 
 outfile.close()
 logger.info("Done!")

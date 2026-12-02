@@ -79,9 +79,16 @@ else:
             ids_na = np.argwhere(ids_ifo == -1)
             snr_vals = f["snr"][:][ids_ifo]
             snr_vals[ids_ifo == -1] = np.nan
-            chisq_vals = f["chisq"][:][ids_ifo] / (2 * f["chisq_dof"][:][ids_ifo] - 2)
-            chisq_vals[ids_ifo == -1] = np.nan
-            newsnr_vals = pycbc.events.ranking.newsnr(snr_vals, chisq_vals)
+            dof = 2 * f["chisq_dof"][:][ids_ifo] - 2
+            valid_chisq = (ids_ifo != -1) & (dof > 0)
+            chisq_vals = np.where(
+                valid_chisq,
+                f["chisq"][:][ids_ifo] / np.where(dof > 0, dof, 1.0),
+                np.nan,
+            )
+            newsnr_vals = pycbc.events.ranking.newsnr(
+                snr_vals, np.where(valid_chisq, chisq_vals, 1.0)
+            )
             snr = [f"{s:.2f}" if not np.isnan(s) else " " for s in snr_vals]
             chisq = [f"{c:.2f}" if not np.isnan(c) else " " for c in chisq_vals]
             newsnr = [f"{s:.2f}" if not np.isnan(s) else " " for s in newsnr_vals]
