@@ -265,6 +265,31 @@ class TestHollowRateContext(unittest.TestCase):
             rtol=1e-6,
         )
 
+    def test_b2_offset_preserves_near_threshold_signal_scale(self):
+        # Near threshold (SNR ~ 6.2), a clean signal typically has tra ~ 2.2
+        # due to the Gaussian max-over-lag floor (~4.0), while a glitch has tra <= 0.
+        snr = np.array([6.2, 10.0], dtype=np.float64)
+        br = np.ones(2, dtype=np.float64)
+        sg = np.ones(2, dtype=np.float64)
+        ac = np.ones(2, dtype=np.float64)
+        tra = np.array([2.2, -1.0], dtype=np.float64)
+
+        base = newsnr_sgveto_autochisq(snr, br, sg, ac)
+        no_offset = newsnr_sgveto_autochisq_context(
+            snr, br, sg, ac, time_reversed_asym=tra, a1_weight=0.0, b2_offset=0.0
+        )
+        with_offset = newsnr_sgveto_autochisq_context(
+            snr, br, sg, ac, time_reversed_asym=tra, a1_weight=0.0, b2_offset=4.0
+        )
+
+        # Without offset, the clean SNR=6.2 trigger is pulled well below threshold
+        self.assertLess(no_offset[0], 5.0)
+        # With offset=4.0, 4.0 + 1.35 * 2.2 = 6.97 >= 6.2 -> zero penalty
+        np.testing.assert_allclose(with_offset[0], base[0], rtol=1e-6)
+        # Glitch with tra = -1.0 remains heavily penalized
+        self.assertLess(with_offset[1], base[1] - 4.0)
+        self.assertGreater(with_offset[1], no_offset[1])
+
 
 if __name__ == "__main__":
     unittest.main()

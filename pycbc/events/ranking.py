@@ -208,6 +208,7 @@ def newsnr_sgveto_autochisq_context(
     a1_w_tid_same=0.45,
     a1_w_min_lr_hi=0.1,
     b2_scale=1.35,
+    b2_offset=0.0,
     **kwargs,
 ):
     """Calculate newsnr_sgveto_autochisq penalized by hollow context rates
@@ -255,6 +256,10 @@ def newsnr_sgveto_autochisq_context(
     b2_scale : float, optional
         Scale factor converting ``time_reversed_asym`` to an SNR ceiling.
         Default is 1.35.
+    b2_offset : float, optional
+        Additive Gaussian extreme-value floor offset applied to the
+        time-reversed asymmetry ceiling ``b2_offset + b2_scale * asym``
+        so clean signals remain on the base ranking scale. Default is 0.0.
     **kwargs
         Additional keyword arguments forwarded to
         :func:`newsnr_sgveto_autochisq`.
@@ -305,7 +310,8 @@ def newsnr_sgveto_autochisq_context(
         if np.any(finite):
             penalty_b2 = np.zeros_like(base)
             penalty_b2[finite] = np.maximum(
-                0.0, base[finite] - float(b2_scale) * asymmetry[finite]
+                0.0,
+                base[finite] - (float(b2_offset) + float(b2_scale) * asymmetry[finite]),
             )
             score -= float(b2_weight) * penalty_b2
 
