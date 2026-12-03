@@ -703,13 +703,64 @@ def get_newsnr_sgveto_autochisq_timereversed(trigs, **kwargs):
     )
 
 
+def _apply_tier3b_penalty(vals, trigs):
+    penalty = np.asarray(trigs["tier3b_penalty"][:], dtype=np.float64)
+    penalty = np.where(np.isfinite(penalty), np.clip(penalty, 0.0, 1.0), 1.0)
+    return np.array(
+        np.asarray(vals, dtype=np.float64) * penalty, ndmin=1, dtype=np.float32
+    )
+
+
+def get_newsnr_sgveto_autochisq_tier3b(trigs, **kwargs):
+    """Calculate newsnr_sgveto_autochisq scaled by precomputed tier3b_penalty.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays including
+        ``tier3b_penalty``.
+    **kwargs
+        Keyword arguments forwarded to :func:`get_newsnr_sgveto_autochisq`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    return _apply_tier3b_penalty(get_newsnr_sgveto_autochisq(trigs, **kwargs), trigs)
+
+
+def get_newsnr_sgveto_autochisq_context_tier3b(trigs, **kwargs):
+    """Calculate newsnr_sgveto_autochisq_context scaled by tier3b_penalty.
+
+    Parameters
+    ----------
+    trigs : dict of numpy.ndarray or h5py.Group
+        Mapping holding single-detector trigger arrays including
+        ``tier3b_penalty``.
+    **kwargs
+        Keyword arguments forwarded to
+        :func:`get_newsnr_sgveto_autochisq_context`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of re-weighted SNR values.
+    """
+    return _apply_tier3b_penalty(
+        get_newsnr_sgveto_autochisq_context(trigs, **kwargs), trigs
+    )
+
+
 sngls_ranking_function_dict = {
     "snr": get_snr,
     "newsnr": get_newsnr,
     "new_snr": get_newsnr,
     "newsnr_sgveto": get_newsnr_sgveto,
     "newsnr_sgveto_autochisq": get_newsnr_sgveto_autochisq,
+    "newsnr_sgveto_autochisq_tier3b": get_newsnr_sgveto_autochisq_tier3b,
     "newsnr_sgveto_autochisq_context": get_newsnr_sgveto_autochisq_context,
+    "newsnr_sgveto_autochisq_context_tier3b": get_newsnr_sgveto_autochisq_context_tier3b,
     "newsnr_sgveto_autochisq_hollow": get_newsnr_sgveto_autochisq_hollow,
     "newsnr_sgveto_autochisq_timereversed": get_newsnr_sgveto_autochisq_timereversed,
     "newsnr_sgveto_psdvar": get_newsnr_sgveto_psdvar,
@@ -728,6 +779,9 @@ reqd_datasets["newsnr_sgveto_autochisq"] = reqd_datasets["newsnr_sgveto"] + [
     "cont_chisq",
     "cont_chisq_dof",
 ]
+reqd_datasets["newsnr_sgveto_autochisq_tier3b"] = reqd_datasets[
+    "newsnr_sgveto_autochisq"
+] + ["tier3b_penalty"]
 reqd_datasets["newsnr_sgveto_autochisq_hollow"] = reqd_datasets[
     "newsnr_sgveto_autochisq"
 ] + ["hollow_rate_tid", "hollow_rate_tid_same", "hollow_min_lr_hi"]
@@ -737,6 +791,9 @@ reqd_datasets["newsnr_sgveto_autochisq_timereversed"] = reqd_datasets[
 reqd_datasets["newsnr_sgveto_autochisq_context"] = reqd_datasets[
     "newsnr_sgveto_autochisq_hollow"
 ] + ["time_reversed_asym"]
+reqd_datasets["newsnr_sgveto_autochisq_context_tier3b"] = reqd_datasets[
+    "newsnr_sgveto_autochisq_context"
+] + ["tier3b_penalty"]
 reqd_datasets["newsnr_sgveto_psdvar"] = reqd_datasets["newsnr_sgveto"] + ["psd_var_val"]
 reqd_datasets["newsnr_sgveto_psdvar_threshold"] = reqd_datasets["newsnr_sgveto_psdvar"]
 reqd_datasets["newsnr_sgveto_psdvar_scaled"] = reqd_datasets["newsnr_sgveto_psdvar"]
