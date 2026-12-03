@@ -1726,11 +1726,15 @@ def get_chisq_from_file_choice(hdfile, chisq_choice):
     if chisq_choice in ["cont", "max_cont_trad", "max_bank_cont", "max_bank_cont_trad"]:
         cont_chisq = hdfile["cont_chisq"][:]
         cont_chisq_dof = hdfile["cont_chisq_dof"][:]
-        red_cont_chisq = cont_chisq / cont_chisq_dof
+        red_cont_chisq = np.where(
+            cont_chisq_dof > 0, cont_chisq / np.maximum(cont_chisq_dof, 1), 1.0
+        )
     if chisq_choice in ["bank", "max_bank_cont", "max_bank_trad", "max_bank_cont_trad"]:
         bank_chisq = hdfile["bank_chisq"][:]
         bank_chisq_dof = hdfile["bank_chisq_dof"][:]
-        red_bank_chisq = bank_chisq / bank_chisq_dof
+        red_bank_chisq = np.where(
+            bank_chisq_dof > 0, bank_chisq / np.maximum(bank_chisq_dof, 1), 1.0
+        )
 
     # return the corresponding reduced chi-squared values depending on the choice
     if chisq_choice == "sg":

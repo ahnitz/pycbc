@@ -606,16 +606,26 @@ class TestPR6FollowupFixes(unittest.TestCase):
         choice_trigs = {
             "chisq": np.array([0.0, 0.0, 0.0, 14.0], dtype=np.float32),
             "chisq_dof": np.array([0, 1, -49, 8], dtype=np.int32),
-            "cont_chisq": np.array([0.5, 0.5, 0.5, 1.0], dtype=np.float32),
-            "cont_chisq_dof": np.array([1, 1, 1, 1], dtype=np.int32),
+            "cont_chisq": np.array([0.0, 0.5, 0.0, 1.0], dtype=np.float32),
+            "cont_chisq_dof": np.array([0, 1, -1, 1], dtype=np.int32),
+            "bank_chisq": np.array([0.0, 2.0, 0.0, 4.0], dtype=np.float32),
+            "bank_chisq_dof": np.array([0, 2, 0, 2], dtype=np.int32),
         }
         np.testing.assert_allclose(
             get_chisq_from_file_choice(choice_trigs, "traditional"),
             [1.0, 1.0, 1.0, 1.0],
         )
         np.testing.assert_allclose(
-            get_chisq_from_file_choice(choice_trigs, "max_cont_trad"),
-            [1.0, 1.0, 1.0, 1.0],
+            get_chisq_from_file_choice(choice_trigs, "cont"),
+            [1.0, 0.5, 1.0, 1.0],
+        )
+        np.testing.assert_allclose(
+            get_chisq_from_file_choice(choice_trigs, "bank"),
+            [1.0, 1.0, 1.0, 2.0],
+        )
+        np.testing.assert_allclose(
+            get_chisq_from_file_choice(choice_trigs, "max_bank_cont_trad"),
+            [1.0, 1.0, 1.0, 2.0],
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -963,6 +973,153 @@ class TestPR6FollowupFixes(unittest.TestCase):
                 }
             )
             self.assertTrue(np.all(np.isfinite(logr)))
+
+    def test_plotting_guards_for_empty_splits_and_skipped_chisq(self):
+        """split_binned handles empty splits and page_coinc_snrchi handles empty/zero-DOF chisq."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        binned_script = os.path.join(
+            repo_root, "bin/all_sky_search/pycbc_fit_sngls_split_binned"
+        )
+        coinc_snrchi_script = os.path.join(
+            repo_root, "bin/plotting/pycbc_page_coinc_snrchi"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_hdf = os.path.join(tmpdir, "bank.hdf")
+            sngl_hdf = os.path.join(tmpdir, "sngl.hdf")
+            inj_trig_hdf = os.path.join(tmpdir, "inj_trig.hdf")
+            coinc_hdf = os.path.join(tmpdir, "coinc.hdf")
+            inj_find_hdf = os.path.join(tmpdir, "injfind.hdf")
+            binned_png = os.path.join(tmpdir, "binned.png")
+            coinc_png = os.path.join(tmpdir, "coinc_snrchi.png")
+
+            # Two templates in separate (eta, chi_eff) splits where only one has >thresh triggers
+            with h5py.File(bank_hdf, "w") as bf:
+                bf["mass1"] = np.array([20.0, 30.0], dtype=np.float32)
+                bf["mass2"] = np.array([20.0, 5.0], dtype=np.float32)
+                bf["spin1z"] = np.array([-0.5, 0.5], dtype=np.float32)
+                bf["spin2z"] = np.array([-0.5, 0.5], dtype=np.float32)
+                bf["approximant"] = np.array(["TaylorF2", "TaylorF2"], dtype="S16")
+
+            with h5py.File(sngl_hdf, "w") as sf:
+                g = sf.create_group("V1")
+                g["snr"] = np.array([4.5, 7.2, 8.1, 4.6], dtype=np.float32)
+                g["chisq"] = np.array([0.0, 14.0, 14.0, 0.0], dtype=np.float32)
+                g["chisq_dof"] = np.array([0, 8, 8, 0], dtype=np.int32)
+                g["cont_chisq"] = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                g["cont_chisq_dof"] = np.array([0, 0, 0, 0], dtype=np.int32)
+                g["sg_chisq"] = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+                g["coa_phase"] = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                g["end_time"] = np.array([1010.0, 1020.0, 1030.0, 1040.0], dtype=np.float64)
+                g["template_id"] = np.array([0, 0, 0, 1], dtype=np.int32)
+                g["template_boundaries"] = np.array([0, 3, 4], dtype=np.int64)
+                g["search/start_time"] = np.array([1000.0], dtype=np.float64)
+                g["search/end_time"] = np.array([1100.0], dtype=np.float64)
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    binned_script,
+                    "--trigger-file",
+                    sngl_hdf,
+                    "--bank-file",
+                    bank_hdf,
+                    "--ifo",
+                    "V1",
+                    "--sngl-ranking",
+                    "newsnr",
+                    "--fit-function",
+                    "rayleigh",
+                    "--stat-fit-threshold",
+                    "6.0",
+                    "--plot-lower-stat-limit",
+                    "6.0",
+                    "--prune-number",
+                    "0",
+                    "--split-param-one",
+                    "eta",
+                    "--split-one-nbins",
+                    "2",
+                    "--split-one-spacing",
+                    "linear",
+                    "--split-param-two",
+                    "chi_eff",
+                    "--split-two-nbins",
+                    "2",
+                    "--split-two-spacing",
+                    "linear",
+                    "--bin-param",
+                    "mtotal",
+                    "--num-bins",
+                    "1",
+                    "--bin-spacing",
+                    "linear",
+                    "--output-file",
+                    binned_png,
+                ],
+                check=True,
+            )
+            self.assertTrue(os.path.getsize(binned_png) > 0)
+
+            with h5py.File(inj_trig_hdf, "w") as itf:
+                g = itf.create_group("V1")
+                g["snr"] = np.array([7.5], dtype=np.float32)
+                g["chisq"] = np.array([14.0], dtype=np.float32)
+                g["chisq_dof"] = np.array([8], dtype=np.int32)
+                g["cont_chisq"] = np.array([1.0], dtype=np.float32)
+                g["cont_chisq_dof"] = np.array([1], dtype=np.int32)
+                g["end_time"] = np.array([1020.0], dtype=np.float64)
+                g["template_id"] = np.array([0], dtype=np.int32)
+                g["template_boundaries"] = np.array([0, 1, 1], dtype=np.int64)
+                g["search/start_time"] = np.array([1000.0], dtype=np.float64)
+                g["search/end_time"] = np.array([1100.0], dtype=np.float64)
+
+            with h5py.File(coinc_hdf, "w") as cf:
+                cf.attrs["ifos"] = "H1 V1"
+                bex = cf.create_group("background_exc")
+                bex["V1/trigger_id"] = np.array([], dtype=np.int64)
+
+            with h5py.File(inj_find_hdf, "w") as iff:
+                fav = iff.create_group("found_after_vetoes")
+                fav["V1/trigger_id"] = np.array([0], dtype=np.int64)
+                fav["injection_index"] = np.array([0], dtype=np.int64)
+                inj = iff.create_group("injections")
+                inj["distance"] = np.array([100.0], dtype=np.float32)
+                inj["ra"] = np.array([0.5], dtype=np.float32)
+                inj["dec"] = np.array([0.2], dtype=np.float32)
+                inj["polarization"] = np.array([0.0], dtype=np.float32)
+                inj["tc"] = np.array([1020.0], dtype=np.float64)
+                inj["inclination"] = np.array([0.3], dtype=np.float32)
+                inj["mass1"] = np.array([20.0], dtype=np.float32)
+                inj["mass2"] = np.array([20.0], dtype=np.float32)
+                inj["spin1z"] = np.array([0.0], dtype=np.float32)
+                inj["spin2z"] = np.array([0.0], dtype=np.float32)
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    coinc_snrchi_script,
+                    "--chisq-choice",
+                    "cont",
+                    "--found-injection-file",
+                    inj_find_hdf,
+                    "--single-injection-file",
+                    inj_trig_hdf,
+                    "--coinc-statistic-file",
+                    coinc_hdf,
+                    "--single-trigger-file",
+                    sngl_hdf,
+                    "--ifo",
+                    "V1",
+                    "--newsnr-contours",
+                    "5",
+                    "7",
+                    "--output-file",
+                    coinc_png,
+                ],
+                check=True,
+            )
+            self.assertTrue(os.path.getsize(coinc_png) > 0)
 
 
 if __name__ == "__main__":
