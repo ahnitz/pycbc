@@ -286,6 +286,36 @@ class CombineFarsTest(unittest.TestCase):
         )
         self.assertEqual(len(combined_empty), 0)
 
+    def test_inclusive_foreground_in_shorter_combo_suppressed_by_bg_only(self):
+        bg_time = {"L1": 12.0, "H1L1": 1000.0}
+        bg_time_exc = {"L1": 11.0, "H1L1": 990.0}
+        sig_dict = {"L1": {"method": "n_louder"}, "H1L1": {"method": "trigger_fit"}}
+        in_combo_time = {"L1": np.array([1.0, 1.0, 1.0]), "H1L1": np.array([1.0, 1.0, 0.0])}
+        # Event 0: loud H1L1 event above L1 bg_exc, but inclusive L1 sees 1 louder fg event (2/12).
+        # Event 1: quieter H1L1 event inside L1 bg_exc (bg_only_far = 3/11 > 1/11) -> stays combined.
+        # Event 2: L1-only event above L1 bg_exc -> keeps its own L1 FAR (2/12).
+        far_inc = {
+            "L1": np.array([2.0 / 12.0, 4.0 / 12.0, 2.0 / 12.0]),
+            "H1L1": np.array([1e-4, 5e-2, 1e-4]),
+        }
+        far_exc = {
+            "L1": np.array([1.0 / 11.0, 3.0 / 11.0, 1.0 / 11.0]),
+            "H1L1": np.array([1e-4, 5e-2, 1e-4]),
+        }
+        coinc_type = np.array([b"H1L1", b"H1L1", b"L1"])
+        combined = significance.combine_fars(
+            far_inc,
+            in_combo_time,
+            coinc_type,
+            bg_time,
+            sig_dict,
+            combos=["L1", "H1L1"],
+            background_far_by_combo=far_exc,
+            background_time_only_by_combo=bg_time_exc,
+        )
+        expected = np.array([1e-4, 4.0 / 12.0 + 5e-2, 2.0 / 12.0])
+        np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
+
 
 # create and populate unittest's test suite
 suite = unittest.TestSuite()
