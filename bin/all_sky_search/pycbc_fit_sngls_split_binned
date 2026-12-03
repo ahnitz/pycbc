@@ -559,11 +559,12 @@ for x in range(args.split_one_nbins):
             )
             lgd_sub = ax.legend(fontsize="small", framealpha=0.5)
 
+            maxyval = max(maxyval, cum_counts.max())
             del vals_inbin, vals_above_thresh
 
-        maxyval = max(maxyval, cum_counts.max())
         ax.grid()
 
+maxyval = max(maxyval, 1)
 for i in range(args.split_one_nbins):
     for j in range(args.split_two_nbins):
         axes[i, j].semilogy(
