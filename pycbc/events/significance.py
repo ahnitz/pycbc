@@ -517,15 +517,18 @@ def combine_fars(
     background_time_by_combo,
     significance_dict,
     combos=None,
+    background_far_by_combo=None,
+    background_time_only_by_combo=None,
 ):
     """
     Combine per-combination FAR arrays across active detector combinations.
 
     Sums each active channel's FAR for every event while suppressing the
-    finite-sample ``(0 + 1) / T_bg`` upper-bound floor from another ``n_louder``
-    channel when that channel observed zero louder background events
-    (``fore_n_louder == 0``) and has strictly shorter background time than the
-    event's own combination.
+    finite-sample ``(0 + 1) / T_bg`` upper-bound floor (and inclusive
+    foreground contamination above the background-only tail) from another
+    ``n_louder`` channel when that channel observed zero louder background
+    events (``fore_n_louder == 0``) and has strictly shorter background time
+    than the event's own combination.
 
     Parameters
     ----------
@@ -547,6 +550,17 @@ def combine_fars(
     combos : sequence of str, optional
         Ordered detector combination names to combine. Defaults to
         ``list(far_by_combo.keys())``.
+    background_far_by_combo : dict, optional
+        Optional mapping from detector combination name to exclusive
+        background-only FAR arrays (Hz). When provided together with
+        ``background_time_only_by_combo``, an inclusive ``n_louder`` channel
+        with zero louder exclusive background events is also suppressed on
+        events belonging to longer-``T_bg`` combinations so louder zero-lag
+        events in the shorter channel do not contaminate inclusive FARs.
+    background_time_only_by_combo : dict, optional
+        Optional mapping from detector combination name to exclusive
+        background-only live time (seconds) corresponding to
+        ``background_far_by_combo``.
 
     Returns
     -------
@@ -569,6 +583,15 @@ def combine_fars(
         if method == "n_louder" and bg_time_combo > 0.0 and len(coinc_arr) > 0:
             floor_far = 1.0 / bg_time_combo
             is_zero_louder = far_vals <= floor_far * (1.0 + 1e-12)
+            if (
+                background_far_by_combo is not None
+                and background_time_only_by_combo is not None
+                and combo in background_far_by_combo
+                and float(background_time_only_by_combo.get(combo, 0.0)) > 0.0
+            ):
+                bg_only_time = float(background_time_only_by_combo[combo])
+                bg_only_far = np.asarray(background_far_by_combo[combo], dtype=float)
+                is_zero_louder |= bg_only_far <= (1.0 / bg_only_time) * (1.0 + 1e-12)
             if np.any(is_zero_louder):
                 other_longer = np.zeros(len(coinc_arr), dtype=bool)
                 for other_combo in combo_list:
