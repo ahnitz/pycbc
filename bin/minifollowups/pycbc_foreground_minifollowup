@@ -25,7 +25,7 @@ import pycbc.workflow as wf
 import pycbc.workflow.minifollowups as mini
 from pycbc import add_common_pycbc_options, init_logging
 from pycbc.events import coinc, select_segments_by_definer
-from pycbc.io import HFile, get_all_subkeys
+from pycbc.io import HFile, get_all_subkeys, sort_statmap_indices
 from pycbc.results import layout
 from pycbc.types import MultiDetOptionAction
 from pycbc.workflow.core import resolve_url_to_file
@@ -152,9 +152,12 @@ num_events = min(num_events, len(stat))
 events_to_read = min(events_to_read, len(stat))
 
 # Get the indices of the events we are considering in the order specified
-sorting = f[file_val + "/" + args.sort_variable][:].argsort()
-if args.sort_order == "descending":
-    sorting = sorting[::-1]
+stat_values = stat if args.sort_variable in ("ifar", "ifar_exc") else None
+sorting = sort_statmap_indices(
+    f[file_val + "/" + args.sort_variable][:],
+    stat_values=stat_values,
+    sort_order=args.sort_order,
+)
 event_idx = sorting[0:events_to_read]
 stat = stat[event_idx]
 

@@ -1089,6 +1089,39 @@ class SingleDetTriggers:
         return self.trigs[cname][:]
 
 
+def sort_statmap_indices(values, stat_values=None, sort_order="descending"):
+    """Return deterministic sort indices with optional ``stat`` tie-breaking.
+
+    Parameters
+    ----------
+    values : array_like
+        Primary ranking values (for example ``ifar`` or ``ifar_exc``).
+    stat_values : array_like, optional
+        Secondary ranking statistic values used to break ties in ``values``
+        via :func:`numpy.lexsort`. Default is ``None``.
+    sort_order : {'descending', 'ascending'}, optional
+        Direction in which to order indices. Default is ``'descending'``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer index array ordering triggers deterministically.
+    """
+    if sort_order not in ("ascending", "descending"):
+        raise ValueError(f"Unsupported sort_order: {sort_order}")
+    primary = np.asarray(values)
+    if len(primary) == 0:
+        return np.array([], dtype=np.intp)
+    if stat_values is not None:
+        # numpy.lexsort uses the last key as primary and prior keys as tie-breakers
+        sorting = np.lexsort((np.asarray(stat_values), primary))
+    else:
+        sorting = np.argsort(primary, kind="stable")
+    if sort_order == "descending":
+        sorting = sorting[::-1]
+    return sorting
+
+
 class ForegroundTriggers:
     # Injection files are expected to only have 'exclusive' IFAR/FAP values,
     # should use has_inc=False for these.
@@ -1156,7 +1189,14 @@ class ForegroundTriggers:
                     self._inclusive = False
             else:
                 ifar = self.coinc_file.get_column("ifar_exc")
-            sorting = ifar.argsort()[::-1]
+            stat_values = (
+                self.coinc_file.get_column("stat")
+                if "stat" in self.coinc_file.columns
+                else None
+            )
+            sorting = sort_statmap_indices(
+                ifar, stat_values=stat_values, sort_order="descending"
+            )
             if self.n_loudest:
                 sorting = sorting[: self.n_loudest]
             self._sort_arr = sorting
@@ -1967,4 +2007,5 @@ __all__ = (
     "name_all_datasets",
     "recursively_save_dict_contents_to_group",
     "save_dict_to_hdf5",
+    "sort_statmap_indices",
 )

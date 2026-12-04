@@ -507,6 +507,105 @@ class PR5ScalabilityTest(unittest.TestCase):
                 self.assertIn("foreground/ifar", hf)
                 self.assertEqual(len(hf["foreground/ifar"][:]), n_bg + 2)
 
+    def test_ifar_stat_tiebreaker(self):
+        from pycbc.io import ForegroundTriggers, sort_statmap_indices
+
+        ifars = np.array([10000.0, 10000.0, 10000.0, 50.0])
+        stats = np.array([22.0, 55.0, 35.0, 99.0])
+        np.testing.assert_array_equal(
+            sort_statmap_indices(ifars, stat_values=stats, sort_order="descending"),
+            np.array([1, 2, 0, 3]),
+        )
+        np.testing.assert_array_equal(
+            sort_statmap_indices(ifars, stat_values=stats, sort_order="ascending"),
+            np.array([3, 0, 2, 1]),
+        )
+        np.testing.assert_array_equal(
+            sort_statmap_indices([], stat_values=[]), np.array([], dtype=np.intp)
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            statmap_hdf = os.path.join(tmpdir, "statmap.hdf")
+            sngl_hdf = os.path.join(tmpdir, "H1_sngls.hdf")
+            bank_hdf = os.path.join(tmpdir, "bank.hdf")
+
+            with h5py.File(bank_hdf, "w") as hf:
+                hf["mass1"] = np.array([30.0], dtype=np.float32)
+                hf["mass2"] = np.array([30.0], dtype=np.float32)
+                hf["spin1z"] = np.array([0.0], dtype=np.float32)
+                hf["spin2z"] = np.array([0.0], dtype=np.float32)
+
+            with h5py.File(sngl_hdf, "w") as hf:
+                grp = hf.create_group("H1")
+                grp["snr"] = np.array([8.0, 15.0, 11.0, 20.0], dtype=np.float32)
+                grp["chisq"] = np.array([7.0, 7.0, 7.0, 7.0], dtype=np.float32)
+                grp["chisq_dof"] = np.array([8, 8, 8, 8], dtype=np.int32)
+                grp["coa_phase"] = np.zeros(4, dtype=np.float32)
+                grp["end_time"] = np.array(
+                    [1001.0, 1002.0, 1003.0, 1004.0], dtype=np.float64
+                )
+                grp["template_id"] = np.zeros(4, dtype=np.int32)
+                grp["template_duration"] = np.ones(4, dtype=np.float32)
+                grp["search/start_time"] = np.array([1000.0], dtype=np.float64)
+                grp["search/end_time"] = np.array([1010.0], dtype=np.float64)
+
+            with h5py.File(statmap_hdf, "w") as hf:
+                hf.attrs["ifos"] = "H1"
+                fg = hf.create_group("foreground")
+                fg["ifar"] = ifars.astype(np.float64)
+                fg["ifar_exc"] = ifars.astype(np.float64)
+                fg["fap"] = np.full(4, 1e-4, dtype=np.float64)
+                fg["fap_exc"] = np.full(4, 1e-4, dtype=np.float64)
+                fg["stat"] = stats.astype(np.float64)
+                fg["template_id"] = np.zeros(4, dtype=np.int32)
+                fg["H1/time"] = np.array(
+                    [1001.0, 1002.0, 1003.0, 1004.0], dtype=np.float64
+                )
+                fg["H1/trigger_id"] = np.arange(4, dtype=np.int64)
+                hf["segments/H1/start"] = np.array([1000.0], dtype=np.float64)
+                hf["segments/H1/end"] = np.array([1010.0], dtype=np.float64)
+
+            ft = ForegroundTriggers(
+                statmap_hdf, bank_hdf, sngl_files=[sngl_hdf], n_loudest=3
+            )
+            np.testing.assert_array_equal(ft.sort_arr, np.array([1, 2, 0]))
+
+            script = os.path.join(
+                REPO_ROOT, "bin", "minifollowups", "pycbc_page_coincinfo"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = REPO_ROOT
+            for rank, expected_stat in ((0, "55.00"), (1, "35.00"), (2, "22.00")):
+                out_html = os.path.join(tmpdir, f"coincinfo_{rank}.html")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        script,
+                        "--statmap-file",
+                        statmap_hdf,
+                        "--statmap-file-subspace-name",
+                        "foreground",
+                        "--single-trigger-files",
+                        sngl_hdf,
+                        "--bank-file",
+                        bank_hdf,
+                        "--n-loudest",
+                        str(rank),
+                        "--sort-variable",
+                        "ifar_exc",
+                        "--sort-order",
+                        "descending",
+                        "--sngl-ranking",
+                        "snr",
+                        "--output-file",
+                        out_html,
+                    ],
+                    check=True,
+                    env=env,
+                )
+                with open(out_html, encoding="utf-8") as fp:
+                    self.assertIn(expected_stat, fp.read())
+
 
 if __name__ == "__main__":
     unittest.main()
