@@ -7,8 +7,8 @@
 #
 # This program is distributed in the hope that it will be useful, but
 # WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General
-# Public License for more details.
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, write to the Free Software Foundation, Inc.,
@@ -28,6 +28,7 @@ import numpy as np
 from scipy.special import i0e, logsumexp
 
 from pycbc.detector import Detector
+from pycbc.events.coherent import coherent_snr, get_projection_matrix
 from pycbc.filter import matched_filter_core
 from pycbc.filter.matchedfilter import get_cutoff_indices
 from pycbc.psd import interpolate, inverse_spectrum_truncation
@@ -44,50 +45,48 @@ _HYPERBOLIC_SIGMA = float(
     np.sqrt(
         np.sum(
             np.polynomial.hermite.hermgauss(61)[1]
-            * (
-                (np.sqrt(2.0) * np.polynomial.hermite.hermgauss(61)[0]) ** 2
-                / (
-                    1.0
-                    + (np.sqrt(2.0) * np.polynomial.hermite.hermgauss(61)[0] / 6.0)
-                    ** 2
+            / np.sqrt(np.pi)
+            * (2.0 * np.polynomial.hermite.hermgauss(61)[0] ** 2)
+            / (
+                1.0
+                + (
+                    np.sqrt(2.0) * np.polynomial.hermite.hermgauss(61)[0] / _HYPERBOLIC_DELTA
                 )
+                ** 2
             )
         )
-        / np.sqrt(np.pi)
     )
 )
 
 
-def _quadratic_interp_complex(series, t_start, dt, t_query):
-    """Interpolate a complex time series using 3-point Lagrange interpolation.
+def _quadratic_interp_complex(series, start_time, dt, query_times):
+    """Interpolate complex time series at ``query_times`` with 3-point Lagrange.
 
     Parameters
     ----------
     series : numpy.ndarray
-        1-D complex array sampled uniformly every ``dt`` seconds.
-    t_start : float
-        Start GPS time of ``series[0]``.
+        Complex inner-product time-series slice.
+    start_time : float
+        GPS timestamp of ``series[0]``.
     dt : float
         Sample spacing in seconds.
-    t_query : float or numpy.ndarray
-        Target GPS time(s) to evaluate.
+    query_times : float or numpy.ndarray
+        Target GPS times at which to evaluate the interpolant.
 
     Returns
     -------
-    numpy.ndarray or complex
-        Interpolated complex value(s), zero outside valid support.
+    numpy.ndarray
+        Interpolated complex values (``0.0 + 0.0j`` outside valid bounds).
     """
-    x = (np.asarray(t_query, dtype=np.float64) - float(t_start)) / float(dt)
-    n_pts = len(series)
-    idx0 = np.rint(x).astype(np.int64)
-    in_bounds = (idx0 >= 1) & (idx0 <= n_pts - 2)
-    idx_safe = np.clip(idx0, 1, n_pts - 2)
-    frac = np.where(in_bounds, x - idx_safe, 0.0)
-
+    pos = (np.asarray(query_times, dtype=np.float64) - float(start_time)) / float(dt)
+    n_len = len(series)
+    idx0 = np.rint(pos).astype(np.int64)
+    in_bounds = (idx0 >= 1) & (idx0 <= n_len - 2)
+    idx_safe = np.clip(idx0, 1, n_len - 2)
+    frac = pos - idx_safe
     y_minus = series[idx_safe - 1]
     y_center = series[idx_safe]
     y_plus = series[idx_safe + 1]
-
     val = (
         0.5 * frac * (frac - 1.0) * y_minus
         + (1.0 - frac * frac) * y_center
@@ -116,13 +115,7 @@ class CoherentHMFollowup:
         Positive-``m`` harmonic modes to include. Default is
         ``((2, 2), (2, 1), (3, 3), (3, 2), (4, 4))``.
     sky_points : int, optional
-        Number of isotropic Fibonacci sky grid points. Default is ``1536``.
-    sky_delta_logl_cut : float, optional
-        Active sky pruning threshold below the peak 2-pol coherent logL bound.
-        Default is ``25.0``.
-    max_active_sky : int, optional
-        Maximum number of active sky pixels retained before tangent-plane
-        refinement. Default is ``64``.
+        Number of isotropic Fibonacci sky grid points. Default is ``768``.
     iota_points : int, optional
         Gauss-Lobatto quadrature nodes on ``cos(iota) in [-1, 1]``.
         Default is ``11``.
@@ -150,8 +143,10 @@ class CoherentHMFollowup:
     tail_entry_floor : float, optional
         Symmetric Stage-4 ranking statistic floor below which candidates are
         passed through unchanged. Default is ``None`` (evaluate all passed
-        candidates without gating when instantiated directly; CLI disables Stage
-        5 when omitted).
+        candidates when instantiated directly; CLI disables Stage 5 when omitted).
+    max_stat : float, optional
+        Optional upper Stage-4 ranking statistic ceiling at or above which
+        candidates pass through unchanged. Default is ``None`` (no upper cutoff).
     hm_weight : float, optional
         Weight applied to the hinged higher-order-mode evidence increment.
         Default is ``0.65``.
@@ -175,8 +170,7 @@ class CoherentHMFollowup:
         positive Stage-5 boosts on high-SNR glitch triggers. Default is ``0.5``.
     null3_weight : float, optional
         Penalty weight applied on 3+ detector coincidences exceeding
-        ``null3_threshold`` in SNR-normalized 2-pol null SNR. Default is
-        ``0.35``.
+        ``null3_threshold`` in SNR-normalized 2-pol null SNR. Default is ``0.35``.
     null3_threshold : float, optional
         Hinge threshold on SNR-normalized 3+ detector null SNR.
         Default is ``1.5``.
@@ -190,9 +184,7 @@ class CoherentHMFollowup:
         ifos,
         approximant="IMRPhenomXHM",
         modes=DEFAULT_MODES_POS,
-        sky_points=1536,
-        sky_delta_logl_cut=25.0,
-        max_active_sky=64,
+        sky_points=768,
         iota_points=11,
         psi_points=12,
         phi_points=16,
@@ -202,6 +194,7 @@ class CoherentHMFollowup:
         dist_max_mpc=10000.0,
         dist_points=32,
         tail_entry_floor=None,
+        max_stat=None,
         hm_weight=0.65,
         coh_weight=0.55,
         hm_threshold=1.9,
@@ -216,9 +209,10 @@ class CoherentHMFollowup:
         self.ifos = list(ifos)
         self.approximant = str(approximant)
         self.modes = tuple((int(l_idx), int(m_idx)) for l_idx, m_idx in modes)
+        if (2, 2) not in self.modes:
+            raise ValueError("Mode list must contain (2, 2)")
+        self.idx_22 = self.modes.index((2, 2))
         self.sky_points = int(sky_points)
-        self.sky_delta_logl_cut = float(sky_delta_logl_cut)
-        self.max_active_sky = int(max_active_sky)
         self.iota_points = int(iota_points)
         self.psi_points = int(psi_points)
         self.phi_points = int(phi_points)
@@ -230,6 +224,7 @@ class CoherentHMFollowup:
         self.tail_entry_floor = (
             None if tail_entry_floor is None else float(tail_entry_floor)
         )
+        self.max_stat = None if max_stat is None else float(max_stat)
         self.hm_weight = float(hm_weight)
         self.coh_weight = float(coh_weight)
         self.hm_threshold = float(hm_threshold)
@@ -245,45 +240,30 @@ class CoherentHMFollowup:
         for det in self.detectors.values():
             det.set_gmst_reference()
 
-        # Isotropic Fibonacci lattice sky quadrature on S^2
+        # Isotropic Fibonacci sky grid on S^2
         idx_sky = np.arange(self.sky_points, dtype=np.float64) + 0.5
-        golden_ratio = 0.5 * (1.0 + np.sqrt(5.0))
-        z_sky = 1.0 - 2.0 * idx_sky / float(self.sky_points)
-        theta_sky = 2.0 * np.pi * idx_sky / golden_ratio
-        self.sky_ra = np.mod(theta_sky, 2.0 * np.pi)
-        self.sky_dec = np.arcsin(np.clip(z_sky, -1.0, 1.0))
-        self.sky_weights = np.full(
-            self.sky_points, 1.0 / float(self.sky_points), dtype=np.float64
-        )
+        golden = 0.5 * (1.0 + np.sqrt(5.0))
+        self.sky_ra = np.mod(2.0 * np.pi * idx_sky / golden, 2.0 * np.pi)
+        self.sky_dec = np.arcsin(np.clip(1.0 - 2.0 * idx_sky / float(self.sky_points), -1.0, 1.0))
+        self.log_w_sky = np.full(self.sky_points, -np.log(float(self.sky_points)))
 
-        # Gauss-Lobatto inclination quadrature on cos(iota) in [-1, 1] (includes +-1)
+        # Gauss-Lobatto quadrature on cos(iota) in [-1, 1] and mode inclination factors
         if self.iota_points < 2:
             raise ValueError("iota_points must be >= 2 for Gauss-Lobatto quadrature")
         if self.iota_points == 2:
             cos_iota = np.array([-1.0, 1.0], dtype=np.float64)
-            gl_weights = np.array([1.0, 1.0], dtype=np.float64)
+            gl_w = np.array([1.0, 1.0], dtype=np.float64)
         else:
-            degree = self.iota_points - 1
-            poly_deriv = np.polynomial.legendre.legder(
-                [0.0] * degree + [1.0]
-            )
-            interior = np.polynomial.legendre.legroots(poly_deriv)
+            deg = self.iota_points - 1
+            coeffs = [0.0] * deg + [1.0]
+            interior = np.polynomial.legendre.legroots(np.polynomial.legendre.legder(coeffs))
             cos_iota = np.concatenate(([-1.0], interior, [1.0]))
-            leg_n = np.polynomial.legendre.legval(
-                cos_iota, [0.0] * degree + [1.0]
-            )
-            gl_weights = 2.0 / (degree * (degree + 1) * (leg_n**2))
-
+            gl_w = 2.0 / (deg * (deg + 1) * np.polynomial.legendre.legval(cos_iota, coeffs) ** 2)
         self.cos_iota = cos_iota
-        self.iota = np.arccos(np.clip(cos_iota, -1.0, 1.0))
-        self.log_w_iota = np.log(0.5 * gl_weights)
-
-        # Precompute mode inclination factors A^+_a(j) and A^x_a(j)
+        self.log_w_iota = np.log(0.5 * gl_w)
         self.amp_plus = np.zeros((self.iota_points, len(self.modes)), dtype=np.float64)
-        self.amp_cross = np.zeros(
-            (self.iota_points, len(self.modes)), dtype=np.float64
-        )
-        for j_inc, inc in enumerate(self.iota):
+        self.amp_cross = np.zeros((self.iota_points, len(self.modes)), dtype=np.float64)
+        for j_inc, inc in enumerate(np.arccos(np.clip(cos_iota, -1.0, 1.0))):
             for mode_idx, (l_idx, m_idx) in enumerate(self.modes):
                 gp = get_glm(l_idx, m_idx, float(inc))
                 gm = get_glm(l_idx, -m_idx, float(inc))
@@ -291,55 +271,34 @@ class CoherentHMFollowup:
                 self.amp_plus[j_inc, mode_idx] = 0.5 * (gp + sign_l * gm)
                 self.amp_cross[j_inc, mode_idx] = 0.5 * (gp - sign_l * gm)
 
-        # Equispaced polarization quadrature on [0, pi)
-        self.psi = np.linspace(0.0, np.pi, self.psi_points, endpoint=False)
-        self.cos2psi = np.cos(2.0 * self.psi)
-        self.sin2psi = np.sin(2.0 * self.psi)
+        # Polarization, phase, arrival-time offset, and volumetric distance grids
+        psi = np.linspace(0.0, np.pi, self.psi_points, endpoint=False)
+        self.cos2psi = np.cos(2.0 * psi)
+        self.sin2psi = np.sin(2.0 * psi)
         self.log_w_psi = np.full(self.psi_points, -np.log(self.psi_points))
 
-        # Equispaced coalescence phase quadrature on [0, 2*pi)
-        self.phi = np.linspace(0.0, 2.0 * np.pi, self.phi_points, endpoint=False)
+        phi = np.linspace(0.0, 2.0 * np.pi, self.phi_points, endpoint=False)
         self.log_w_phi = np.full(self.phi_points, -np.log(self.phi_points))
         m_arr = np.array([m_idx for _, m_idx in self.modes], dtype=np.float64)
-        self.phase_factor = ((-1j) ** m_arr[None, :]) * np.exp(
-            1j * self.phi[:, None] * m_arr[None, :]
-        )
+        self.phase_factor = ((-1j) ** m_arr[None, :]) * np.exp(1j * phi[:, None] * m_arr[None, :])
 
-        # Coalescence time offset quadrature on [-dt_half_window, +dt_half_window]
         if self.dt_points == 1:
             self.dt_grid = np.array([0.0], dtype=np.float64)
             self.log_w_dt = np.array([0.0], dtype=np.float64)
         else:
-            self.dt_grid = np.linspace(
-                -self.dt_half_window, self.dt_half_window, self.dt_points
-            )
+            self.dt_grid = np.linspace(-self.dt_half_window, self.dt_half_window, self.dt_points)
             dt_w = np.ones(self.dt_points, dtype=np.float64)
-            dt_w[0] = 0.5
-            dt_w[-1] = 0.5
-            dt_w /= dt_w.sum()
-            self.log_w_dt = np.log(dt_w)
+            dt_w[0] = dt_w[-1] = 0.5
+            self.log_w_dt = np.log(dt_w / dt_w.sum())
 
-        # Volumetric D_L^2 dD_L = D_L^3 d(ln D_L) quadrature via Gauss-Legendre in ln(D_L)
         u_nodes, u_weights = np.polynomial.legendre.leggauss(self.dist_points)
-        ln_dmin = np.log(self.dist_min_mpc)
-        ln_dmax = np.log(self.dist_max_mpc)
+        ln_dmin, ln_dmax = np.log(self.dist_min_mpc), np.log(self.dist_max_mpc)
         half_span = 0.5 * (ln_dmax - ln_dmin)
-        ln_d = 0.5 * (ln_dmax + ln_dmin) + half_span * u_nodes
-        self.dist_grid = np.exp(ln_d)
-        self.inv_dist = 1.0 / self.dist_grid
+        dist_grid = np.exp(0.5 * (ln_dmax + ln_dmin) + half_span * u_nodes)
+        self.inv_dist = 1.0 / dist_grid
         self.inv_dist_sq = self.inv_dist**2
-        raw_w = (
-            u_weights
-            * half_span
-            * 3.0
-            * (self.dist_grid**3)
-            / (self.dist_max_mpc**3 - self.dist_min_mpc**3)
-        )
+        raw_w = u_weights * half_span * 3.0 * (dist_grid**3) / (self.dist_max_mpc**3 - self.dist_min_mpc**3)
         self.log_w_dist = np.log(raw_w / np.sum(raw_w))
-
-        if (2, 2) not in self.modes:
-            raise ValueError("Mode list must contain (2, 2)")
-        self.idx_22 = self.modes.index((2, 2))
 
     @classmethod
     def insert_option_group(cls, parser):
@@ -368,8 +327,8 @@ class CoherentHMFollowup:
         group.add_argument(
             "--stage5-sky-points",
             type=int,
-            default=1536,
-            help="Number of isotropic sky quadrature points [default=1536].",
+            default=768,
+            help="Number of isotropic sky quadrature points [default=768].",
         )
         group.add_argument(
             "--stage5-tail-entry-floor",
@@ -377,6 +336,13 @@ class CoherentHMFollowup:
             default=None,
             help="Symmetric Stage-4 statistic floor to enter Stage 5. "
             "Default is None (disabled).",
+        )
+        group.add_argument(
+            "--stage5-max-stat",
+            type=float,
+            default=None,
+            help="Optional upper Stage-4 statistic ceiling above which "
+            "candidates pass through untouched [default=None (no upper cutoff)].",
         )
         group.add_argument(
             "--stage5-hm-weight",
@@ -399,16 +365,14 @@ class CoherentHMFollowup:
         Parameters
         ----------
         args : argparse.Namespace
-            Parsed CLI arguments containing options from
-            :meth:`insert_option_group`.
+            Parsed CLI arguments containing options from :meth:`insert_option_group`.
         ifos : sequence of str
             Detector names for the target network.
 
         Returns
         -------
         CoherentHMFollowup or None
-            Configured instance, or ``None`` if ``stage5_tail_entry_floor``
-            is ``None``.
+            Configured instance, or ``None`` if ``stage5_tail_entry_floor`` is ``None``.
         """
         if args.stage5_tail_entry_floor is None:
             return None
@@ -417,9 +381,105 @@ class CoherentHMFollowup:
             approximant=args.stage5_approximant,
             sky_points=args.stage5_sky_points,
             tail_entry_floor=args.stage5_tail_entry_floor,
+            max_stat=args.stage5_max_stat,
             hm_weight=args.stage5_hm_weight,
             coh_weight=args.stage5_coh_weight,
         )
+
+    @staticmethod
+    def compute_symmetric_stopping_floor(
+        bg_stats,
+        target_bg_stat=None,
+        target_ifar_yr=None,
+        bg_time_sec=None,
+        decimation_factors=None,
+        delta_stat_clip=(-4.0, 5.0),
+    ):
+        """Determine symmetric Stage-5 stopping floor strictly from time-slide background.
+
+        Parameters
+        ----------
+        bg_stats : array_like
+            Stage-4 ranking statistic array from time-slide background only.
+        target_bg_stat : float, optional
+            Target Stage-4/5 ranking threshold ``S_target_bg``. If ``None``,
+            inferred from ``target_ifar_yr`` and ``bg_time_sec``. Default is ``None``.
+        target_ifar_yr : float, optional
+            Target background IFAR (years) used when ``target_bg_stat`` is ``None``.
+        bg_time_sec : float, optional
+            Total background live time (seconds) matching ``bg_stats``.
+        decimation_factors : array_like, optional
+            Per-event decimation weights matching ``bg_stats``. Default is ``None``.
+        delta_stat_clip : tuple of (float, float), optional
+            Stage-5 statistic bounds ``(clip_low, clip_high)``. Default is ``(-4.0, 5.0)``.
+
+        Returns
+        -------
+        float
+            Symmetric stopping floor ``S_floor = S_target_bg - max(0, clip_high)``.
+        """
+        bg_arr = np.asarray(bg_stats, dtype=np.float64)
+        if len(bg_arr) == 0:
+            raise ValueError("bg_stats cannot be empty when computing stopping floor")
+        if target_bg_stat is None:
+            if target_ifar_yr is None or bg_time_sec is None:
+                raise ValueError("Provide target_bg_stat or both target_ifar_yr and bg_time_sec")
+            dec_arr = (
+                np.ones(len(bg_arr), dtype=np.float64)
+                if decimation_factors is None
+                else np.asarray(decimation_factors, dtype=np.float64)
+            )
+            order = np.argsort(bg_arr)[::-1]
+            far_hz = np.cumsum(dec_arr[order]) / float(bg_time_sec)
+            valid = np.flatnonzero(far_hz <= 1.0 / (float(target_ifar_yr) * 86400.0 * 365.25))
+            resolved_target = float(bg_arr[order[0 if len(valid) == 0 else int(valid[-1])]])
+        else:
+            resolved_target = float(target_bg_stat)
+        return resolved_target - max(0.0, float(delta_stat_clip[1]))
+
+    @staticmethod
+    def order_candidates_banded(
+        stats,
+        gps_times,
+        band_edges=(14.0, 12.0, 10.5, 9.5, 8.5, 7.5),
+        block_sec=4096.0,
+    ):
+        """Order candidates in descending stat bands and ascending GPS/frame blocks.
+
+        Parameters
+        ----------
+        stats : array_like
+            Stage-4 ranking statistic array.
+        gps_times : array_like
+            Candidate GPS timestamps used for sequential frame locality.
+        band_edges : sequence of float, optional
+            Descending Stage-4 band boundaries. Default is
+            ``(14.0, 12.0, 10.5, 9.5, 8.5, 7.5)``.
+        block_sec : float, optional
+            Frame cache block size in seconds within each band. Default is ``4096.0``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Permutation array ordering candidates top-down by band and monotonically
+            by ``(frame_block, gps_time)`` within each band.
+        """
+        stat_arr = np.asarray(stats, dtype=np.float64)
+        time_arr = np.asarray(gps_times, dtype=np.float64)
+        if len(stat_arr) != len(time_arr):
+            raise ValueError("stats and gps_times must have identical length")
+        if len(stat_arr) == 0:
+            return np.zeros(0, dtype=np.int64)
+        edges_desc = sorted((float(e) for e in band_edges), reverse=True)
+        band_id = np.full(len(stat_arr), len(edges_desc), dtype=np.int64)
+        for b_idx in range(len(edges_desc) - 1, -1, -1):
+            band_id[stat_arr >= edges_desc[b_idx]] = b_idx
+        block_id = (
+            np.floor(time_arr / float(block_sec)).astype(np.int64)
+            if (block_sec is not None and float(block_sec) > 0.0)
+            else np.zeros(len(stat_arr), dtype=np.int64)
+        )
+        return np.lexsort((time_arr, block_id, band_id))
 
     @staticmethod
     def condition_strain_and_psd(
@@ -430,56 +490,45 @@ class CoherentHMFollowup:
         td_prefilter="hyperbolic",
         edge_taper_seconds=2.0,
     ):
-        """Condition a localized strain TimeSeries and PSD for Stage-5 filtering.
-
-        Interpolates ``psd_fs`` onto the window frequency grid, applies
-        ``inverse_spectrum_truncation``, applies a symmetric cosine edge taper to
-        ``strain_ts`` to prevent seismic leakage, and optionally applies the
-        5-OGC Gauss-Hermite-normalized hyperbolic whitened prefilter.
+        """Apply PSD truncation, window taper, and optional hyperbolic TD prefilter.
 
         Parameters
         ----------
         strain_ts : pycbc.types.TimeSeries
-            Conditioned time-domain strain slice for one candidate window.
+            Conditioned detector strain time series for the candidate window.
         psd_fs : pycbc.types.FrequencySeries
-            Estimated power spectral density for the enclosing segment.
+            Noise power spectral density estimate.
         low_freq_cutoff : float
             Low-frequency integration bound (Hz).
         high_freq_cutoff : float
             High-frequency integration bound (Hz).
         td_prefilter : str, optional
-            Time-domain whitened prefilter mode (``"hyperbolic"`` or
-            ``"none"``). Default is ``"hyperbolic"``.
+            Time-domain whitened prefilter mode (``"hyperbolic"`` or ``"none"``).
+            Default is ``"hyperbolic"``.
         edge_taper_seconds : float, optional
-            Cosine taper width applied at both ends of ``strain_ts``.
-            Default is ``2.0``.
+            Cosine taper width applied at both ends of ``strain_ts``. Default is ``2.0``.
 
         Returns
         -------
         tuple of (pycbc.types.FrequencySeries, pycbc.types.FrequencySeries)
             Conditioned strain frequency series and matched truncated PSD.
         """
-        # Interpolate PSD to exact window Nyquist length and sanitize before truncation
+        # Interpolate PSD to exact Nyquist length and sanitize before truncation
         win_df = 1.0 / float(strain_ts.duration)
-        target_flen = len(strain_ts) // 2 + 1
-        psd_interp = interpolate(psd_fs, win_df, length=target_flen)
-        psd_raw_arr = np.asarray(psd_interp.numpy(), dtype=np.float64).copy()
-        pos_raw = np.isfinite(psd_raw_arr) & (psd_raw_arr > 0.0)
-        pos_raw_min = float(np.min(psd_raw_arr[pos_raw])) if np.any(pos_raw) else 1e-48
-        psd_raw_arr[~pos_raw] = pos_raw_min
-        psd_interp = FrequencySeries(psd_raw_arr, delta_f=win_df, copy=False)
-        max_trunc_len = min(16 * int(round(1.0 / float(strain_ts.delta_t))), len(strain_ts) // 2)
+        psd_interp = interpolate(psd_fs, win_df, length=len(strain_ts) // 2 + 1)
+        psd_raw = np.asarray(psd_interp.numpy(), dtype=np.float64).copy()
+        pos_raw = np.isfinite(psd_raw) & (psd_raw > 0.0)
+        psd_raw[~pos_raw] = float(np.min(psd_raw[pos_raw])) if np.any(pos_raw) else 1e-48
         psd_clean = inverse_spectrum_truncation(
-            psd_interp,
-            max_trunc_len,
+            FrequencySeries(psd_raw, delta_f=win_df, copy=False),
+            min(16 * int(round(1.0 / float(strain_ts.delta_t))), len(strain_ts) // 2),
             low_frequency_cutoff=float(low_freq_cutoff),
         )
         psd_arr = psd_clean.numpy()
         pos_bins = np.isfinite(psd_arr) & (psd_arr > 0.0)
-        pos_min = float(np.min(psd_arr[pos_bins])) if np.any(pos_bins) else 1e-48
-        psd_arr[~pos_bins] = pos_min
+        psd_arr[~pos_bins] = float(np.min(psd_arr[pos_bins])) if np.any(pos_bins) else 1e-48
 
-        # Taper float64 strain copy and transform to complex128 frequency domain
+        # Taper float64 strain window and apply optional hyperbolic whitened prefilter
         arr_t = np.asarray(strain_ts.numpy(), dtype=np.float64).copy()
         if edge_taper_seconds > 0.0:
             nt = min(len(arr_t) // 8, int(round(float(edge_taper_seconds) / float(strain_ts.delta_t))))
@@ -488,43 +537,20 @@ class CoherentHMFollowup:
                 arr_t[:nt] *= taper
                 arr_t[-nt:] *= taper[::-1]
 
-        data_fs = TimeSeries(
-            arr_t, delta_t=float(strain_ts.delta_t), epoch=strain_ts.start_time
-        ).to_frequencyseries()
-
-        # Apply optional time-domain hyperbolic prefilter to suppress loud non-Gaussian spikes
+        data_fs = TimeSeries(arr_t, delta_t=float(strain_ts.delta_t), epoch=strain_ts.start_time).to_frequencyseries()
         if td_prefilter == "hyperbolic":
             arr_f = data_fs.numpy().copy()
             freqs = data_fs.sample_frequencies.numpy()
-            band = (
-                (freqs >= float(low_freq_cutoff))
-                & (freqs <= float(high_freq_cutoff))
-                & (psd_arr > 0.0)
-            )
+            band = (freqs >= float(low_freq_cutoff)) & (freqs <= float(high_freq_cutoff)) & (psd_arr > 0.0)
             if np.any(band):
                 td_norm = float(np.sqrt(np.sum(band) * float(data_fs.delta_f)))
                 w_fd = np.zeros_like(arr_f)
                 w_fd[band] = arr_f[band] / np.sqrt(psd_arr[band])
-                w_ts = (
-                    FrequencySeries(w_fd, delta_f=data_fs.delta_f, copy=False)
-                    .to_timeseries()
-                    .numpy()
-                    / td_norm
-                )
-                w_ts = (
-                    w_ts
-                    / np.sqrt(1.0 + (w_ts / _HYPERBOLIC_DELTA) ** 2)
-                    / _HYPERBOLIC_SIGMA
-                )
-                w_back = (
-                    TimeSeries(w_ts * td_norm, delta_t=float(strain_ts.delta_t), copy=False)
-                    .to_frequencyseries()
-                    .numpy()
-                )
+                w_ts = FrequencySeries(w_fd, delta_f=data_fs.delta_f, copy=False).to_timeseries().numpy() / td_norm
+                w_ts = w_ts / np.sqrt(1.0 + (w_ts / _HYPERBOLIC_DELTA) ** 2) / _HYPERBOLIC_SIGMA
+                w_back = TimeSeries(w_ts * td_norm, delta_t=float(strain_ts.delta_t), copy=False).to_frequencyseries().numpy()
                 arr_f[band] = w_back[band] * np.sqrt(psd_arr[band])
-            data_fs = FrequencySeries(
-                arr_f, delta_f=data_fs.delta_f, epoch=data_fs.epoch
-            )
+            data_fs = FrequencySeries(arr_f, delta_f=data_fs.delta_f, epoch=data_fs.epoch)
         return data_fs, psd_clean
 
     def generate_basis_modes(self, mass1, mass2, spin1z, spin2z, delta_f, f_lower, f_final):
@@ -541,16 +567,16 @@ class CoherentHMFollowup:
         spin2z : float
             Aligned dimensionless spin of secondary.
         delta_f : float
-            Frequency bin spacing in Hz.
+            Frequency grid spacing (Hz).
         f_lower : float
-            Waveform starting frequency in Hz.
+            Waveform starting frequency (Hz).
         f_final : float
-            Waveform ending frequency in Hz.
+            Waveform ending frequency (Hz).
 
         Returns
         -------
         dict
-            Mapping ``(l, m) -> pycbc.types.FrequencySeries`` at 1 Mpc.
+            Mapping ``(l, m) -> pycbc.types.FrequencySeries`` for each mode.
         """
         raw_modes = get_fd_waveform_modes(
             approximant=self.approximant,
@@ -564,19 +590,17 @@ class CoherentHMFollowup:
             f_ref=float(f_lower),
             distance=1.0,
             coa_phase=0.0,
-            mode_array=list(self.modes),
+            mode_array=[list(m) for m in self.modes],
         )
-        basis = {}
-        for mode in self.modes:
-            u_lm, _ = raw_modes[mode]
-            h_lm = FrequencySeries(
-                2.0 * np.conj(u_lm.numpy()),
-                delta_f=float(u_lm.delta_f),
-                epoch=u_lm.epoch,
+        return {
+            mode: FrequencySeries(
+                2.0 * np.conj(raw_modes[mode][0].numpy()),
+                delta_f=float(raw_modes[mode][0].delta_f),
+                epoch=raw_modes[mode][0].epoch,
                 copy=False,
             )
-            basis[mode] = h_lm
-        return basis
+            for mode in self.modes
+        }
 
     def compute_mode_inner_products(
         self,
@@ -605,57 +629,33 @@ class CoherentHMFollowup:
         high_freq_cutoff : float or dict
             High-frequency integration cutoff (Hz).
         window_half_sec : float, optional
-            Half-width in seconds around ``trig_times[ifo]`` to slice inner
-            products. Default is ``0.05``.
+            Half-width in seconds around ``trig_times[ifo]``. Default is ``0.05``.
 
         Returns
         -------
         tuple
-            ``(z_series, z_start, z_dt, gram_matrices)`` dictionaries keyed by
-            detector.
+            ``(z_series, z_start, z_dt, gram_matrices)`` dictionaries keyed by IFO.
         """
-        z_series = {}
-        z_start = {}
-        z_dt = {}
-        gram_matrices = {}
-
+        z_series, z_start, z_dt, gram_matrices = {}, {}, {}, {}
         for ifo in self.ifos:
             d_fs = strain_fd[ifo]
             psd_fs = psd_fd[ifo]
-            df = float(d_fs.delta_f)
-            flen = len(d_fs)
+            df, flen, epoch = float(d_fs.delta_f), len(d_fs), float(d_fs.epoch)
             n_time = 2 * (flen - 1)
             dt = 1.0 / (n_time * df)
-            epoch = float(d_fs.epoch)
-            trig_t = float(trig_times[ifo])
             if d_fs.dtype != np.complex128:
-                d_fs = FrequencySeries(
-                    np.asarray(d_fs.numpy(), dtype=np.complex128),
-                    delta_f=df,
-                    epoch=epoch,
-                    copy=False,
-                )
+                d_fs = FrequencySeries(np.asarray(d_fs.numpy(), dtype=np.complex128), delta_f=df, epoch=epoch, copy=False)
 
-            f_lo = (
-                float(low_freq_cutoff[ifo])
-                if isinstance(low_freq_cutoff, dict)
-                else float(low_freq_cutoff)
-            )
-            f_hi = (
-                float(high_freq_cutoff[ifo])
-                if isinstance(high_freq_cutoff, dict)
-                else float(high_freq_cutoff)
-            )
+            f_lo = float(low_freq_cutoff[ifo]) if isinstance(low_freq_cutoff, dict) else float(low_freq_cutoff)
+            f_hi = float(high_freq_cutoff[ifo]) if isinstance(high_freq_cutoff, dict) else float(high_freq_cutoff)
             kmin, kmax = get_cutoff_indices(f_lo, f_hi, df, n_time)
-            kmin = max(1, int(kmin))
-            kmax = min(flen, int(kmax))
-
-            # Align matched filter output across cyclic shift around trig_t
+            kmin, kmax = max(1, int(kmin)), min(flen, int(kmax))
             inv_psd_band = 1.0 / psd_fs.numpy()[kmin:kmax]
             h_band = np.zeros((len(self.modes), kmax - kmin), dtype=np.complex128)
             z_slices = []
             slice_start_time = None
 
+            # Compute <H_a | d>(t) via matched_filter_core and slice around trig_times[ifo]
             for mode_idx, mode in enumerate(self.modes):
                 h_fs = basis_modes[mode]
                 if len(h_fs) != flen:
@@ -666,322 +666,108 @@ class CoherentHMFollowup:
                 else:
                     h_aligned = h_fs
                 h_band[mode_idx] = h_aligned.numpy()[kmin:kmax]
-
                 snr_raw, _, _ = matched_filter_core(
-                    h_aligned,
-                    d_fs,
-                    psd=psd_fs,
-                    low_frequency_cutoff=f_lo,
-                    high_frequency_cutoff=f_hi,
+                    h_aligned, d_fs, psd=psd_fs, low_frequency_cutoff=f_lo, high_frequency_cutoff=f_hi
                 )
-                # Raw complex inner product <H_a | d> = 4 * df * N_time * ifft(...)
-                sh_ts = TimeSeries(
-                    (4.0 * df) * snr_raw.numpy(),
-                    delta_t=dt,
-                    epoch=epoch,
-                )
-                # Shift window smoothly into [trig_t - win, trig_t + win] via roll
-                rel_center = trig_t - epoch
                 half_idx = int(np.ceil(window_half_sec / dt)) + 4
-                c_idx = int(np.round(rel_center / dt))
-                roll_shift = (n_time // 2) - c_idx
-                rolled = np.roll(sh_ts.numpy(), roll_shift)
-                i_lo = (n_time // 2) - half_idx
-                i_hi = (n_time // 2) + half_idx + 1
-                z_slices.append(rolled[i_lo:i_hi])
+                c_idx = int(np.round((float(trig_times[ifo]) - epoch) / dt))
+                rolled = np.roll((4.0 * df) * snr_raw.numpy(), (n_time // 2) - c_idx)
+                z_slices.append(rolled[(n_time // 2) - half_idx : (n_time // 2) + half_idx + 1])
                 if slice_start_time is None:
                     slice_start_time = epoch + (c_idx - half_idx) * dt
 
             z_series[ifo] = np.stack(z_slices, axis=0)
             z_start[ifo] = float(slice_start_time)
             z_dt[ifo] = float(dt)
-
-            # Exact Hermitian Gram matrix G_{ab} = 4 * df * sum_k H_a* H_b / S_n
-            weighted = h_band * inv_psd_band[None, :]
-            gram = 4.0 * df * np.einsum("ak,bk->ab", np.conj(h_band), weighted)
-            gram_matrices[ifo] = gram
+            gram_matrices[ifo] = 4.0 * df * np.einsum("ak,bk->ab", np.conj(h_band), h_band * inv_psd_band[None, :])
 
         return z_series, z_start, z_dt, gram_matrices
 
-    def _eval_22_sky_bound(
-        self,
-        ra_arr,
-        dec_arr,
-        ref_time,
-        trig_times,
-        slide_shifts,
-        z_series,
-        z_start,
-        z_dt,
-        g22_vec,
-    ):
-        """Evaluate 2-polarization (2, 2) coherent SNR^2 and volume bound on sky pixels.
+    def _eval_grid_subset(self, z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=None):
+        """Evaluate vectorized sky x dt x iota x psi x phi x D_L evidence integral.
 
         Parameters
         ----------
-        ra_arr : numpy.ndarray
-            Right ascension grid values (radians).
-        dec_arr : numpy.ndarray
-            Declination grid values (radians).
-        ref_time : float
-            Reference GPS time for antenna patterns and light-travel delays.
-        trig_times : dict
-            Mapping ``ifo -> float`` of un-slid detector trigger GPS times.
-        slide_shifts : dict
-            Mapping ``ifo -> float`` of discrete time-slide shifts.
-        z_series : dict
-            Mapping ``ifo -> numpy.ndarray`` of mode inner-product slices.
-        z_start : dict
-            Mapping ``ifo -> float`` of slice start GPS times.
-        z_dt : dict
-            Mapping ``ifo -> float`` of slice sample spacings.
-        g22_vec : numpy.ndarray
-            Per-detector ``(2, 2)`` mode squared norms.
-
-        Returns
-        -------
-        tuple
-            ``(rho_coh_sq, logl_bound, delays, fp_mat, fc_mat, tc_sky)``.
-        """
-        i22 = self.idx_22
-
-        # Compute per-detector time delays and unrotated antenna responses
-        delays = {}
-        fp0 = {}
-        fc0 = {}
-        for ifo, det in self.detectors.items():
-            delays[ifo] = det.time_delay_from_earth_center(ra_arr, dec_arr, ref_time)
-            fp_arr, fc_arr = det.antenna_pattern(ra_arr, dec_arr, 0.0, ref_time)
-            fp0[ifo] = fp_arr
-            fc0[ifo] = fc_arr
-        fp_mat = np.stack([fp0[ifo] for ifo in self.ifos], axis=0)
-        fc_mat = np.stack([fc0[ifo] for ifo in self.ifos], axis=0)
-        tc_sky = np.mean(
-            [
-                float(trig_times[ifo]) - slide_shifts[ifo] - delays[ifo]
-                for ifo in self.ifos
-            ],
-            axis=0,
-        )
-        z22_sky = np.zeros((len(self.ifos), len(ra_arr)), dtype=np.complex128)
-        for d_idx, ifo in enumerate(self.ifos):
-            t_query = tc_sky + delays[ifo] + slide_shifts[ifo]
-            z22_sky[d_idx] = _quadratic_interp_complex(
-                z_series[ifo][i22], z_start[ifo], z_dt[ifo], t_query
-            )
-
-        # Solve 2-polarization linear least-squares coherent projection bound
-        sqrt_g = np.sqrt(np.maximum(g22_vec, 1e-12))[:, None]
-        wp = fp_mat * sqrt_g
-        wc = fc_mat * sqrt_g
-        wp_sq = np.sum(wp * wp, axis=0)
-        wc_sq = np.sum(wc * wc, axis=0)
-        wpc = np.sum(wp * wc, axis=0)
-        det_w = np.maximum(wp_sq * wc_sq - wpc * wpc, 1e-12)
-        z_norm = z22_sky / sqrt_g
-        zp = np.sum(wp * z_norm, axis=0)
-        zc = np.sum(wc * z_norm, axis=0)
-        rho_coh_sq = np.maximum(
-            0.0,
-            np.real(
-                (
-                    wc_sq * zp * np.conj(zp)
-                    + wp_sq * zc * np.conj(zc)
-                    - wpc * (zp * np.conj(zc) + zc * np.conj(zp))
-                )
-                / det_w
-            ),
-        )
-        logl_bound = 0.5 * rho_coh_sq + 1.5 * np.log(
-            np.maximum(wp_sq + wc_sq, 1e-12)
-        )
-        return rho_coh_sq, logl_bound, delays, fp_mat, fc_mat, tc_sky
-
-    @staticmethod
-    def _subdivide_pixels(ra_arr, dec_arr, weight_arr, indices, step):
-        """Replace selected sky cells with 3x3 tangent-plane sub-grids preserving sum(w).
-
-        Parameters
-        ----------
-        ra_arr : numpy.ndarray
-            Current sky right ascensions (radians).
-        dec_arr : numpy.ndarray
-            Current sky declinations (radians).
-        weight_arr : numpy.ndarray
-            Current sky pixel quadrature weights.
-        indices : numpy.ndarray
-            Indices of coarse sky pixels to subdivide.
-        step : float
-            Angular step size (radians) of the 3x3 refinement sub-grid.
-
-        Returns
-        -------
-        tuple of numpy.ndarray
-            Refined ``(ra_arr, dec_arr, weight_arr)`` arrays.
-        """
-        offs = np.array([-step, 0.0, step], dtype=np.float64)
-        du, dv = np.meshgrid(offs, offs, indexing="ij")
-        du, dv = du.ravel(), dv.ravel()
-
-        keep = np.ones(len(ra_arr), dtype=bool)
-        keep[indices] = False
-        out_ra = [ra_arr[keep]]
-        out_dec = [dec_arr[keep]]
-        out_weights = [weight_arr[keep]]
-        for idx in indices:
-            ra0, dec0, w0 = ra_arr[idx], dec_arr[idx], weight_arr[idx]
-            cos_d = max(0.05, np.cos(dec0))
-            out_dec.append(
-                np.clip(dec0 + dv, -0.5 * np.pi + 1e-4, 0.5 * np.pi - 1e-4)
-            )
-            out_ra.append(np.mod(ra0 + du / cos_d, 2.0 * np.pi))
-            out_weights.append(np.full(9, w0 / 9.0, dtype=np.float64))
-        return (
-            np.concatenate(out_ra),
-            np.concatenate(out_dec),
-            np.concatenate(out_weights),
-        )
-
-    def _marginalize_weighted_distance(self, x_arr, y_arr, log_weights):
-        """Marginalize weighted exp(x/D - y/(2D^2)) over D_L^2 with convex pruning.
-
-        Parameters
-        ----------
-        x_arr : numpy.ndarray
-            Matched-filter inner products ``Re<h_unit|d>``.
-        y_arr : numpy.ndarray
-            Template squared norms ``<h_unit|h_unit>``.
-        log_weights : numpy.ndarray
-            Prior log quadrature weights across extrinsic axes.
-
-        Returns
-        -------
-        tuple
-            ``(ln_b, best_sky_local, best_iota)``.
-        """
-        shape = x_arr.shape
-        x_flat = x_arr.ravel()
-        y_flat = np.broadcast_to(y_arr, shape).ravel()
-        lw_flat = np.broadcast_to(log_weights, shape).ravel()
-
-        # Exact upper bound max_{D in [Dmin, Dmax]} (x/D - y/(2 D^2)) >= log_d_marg(x, y)
-        d_opt = np.clip(
-            y_flat / np.maximum(x_flat, 1e-12), self.dist_min_mpc, self.dist_max_mpc
-        )
-        ub = np.maximum(
-            x_flat / d_opt - 0.5 * y_flat / (d_opt * d_opt),
-            x_flat / self.dist_max_mpc - 0.5 * y_flat / (self.dist_max_mpc**2),
-        )
-        k_opt = np.clip(
-            np.searchsorted(self.dist_grid, d_opt), 0, len(self.dist_grid) - 1
-        )
-        lb = (
-            x_flat * self.inv_dist[k_opt]
-            - 0.5 * y_flat * self.inv_dist_sq[k_opt]
-            + self.log_w_dist[k_opt]
-        )
-
-        keep_mask = (ub + lw_flat >= float(np.max(lb + lw_flat)) - 35.0) | (
-            ub >= float(np.max(lb)) - 10.0
-        )
-        keep_idx = np.flatnonzero(keep_mask)
-        xm = x_flat[keep_idx]
-        ym = y_flat[keep_idx]
-        lwm = lw_flat[keep_idx]
-
-        # Chunked pure-NumPy logsumexp over D_L on surviving cells
-        inv_d = self.inv_dist
-        inv_d2_half = 0.5 * self.inv_dist_sq
-        log_d_sub = np.empty(len(keep_idx), dtype=np.float64)
-        for start in range(0, len(keep_idx), 16384):
-            stop = start + 16384
-            li = (
-                xm[start:stop, None] * inv_d
-                - ym[start:stop, None] * inv_d2_half
-                + self.log_w_dist
-            )
-            row_max = np.max(li, axis=-1)
-            log_d_sub[start:stop] = row_max + np.log(
-                np.sum(np.exp(li - row_max[:, None]), axis=-1)
-            )
-
-        log_post_sub = log_d_sub + lwm
-        p_max = float(np.max(log_post_sub))
-        ln_b = p_max + float(np.log(np.sum(np.exp(log_post_sub - p_max))))
-        best_flat = int(keep_idx[int(np.argmax(log_d_sub))])
-        best_unravel = np.unravel_index(best_flat, shape)
-        return ln_b, int(best_unravel[0]), int(best_unravel[2])
-
-    def _incoherent_22_evidence(self, z_series, z_start, z_dt, gram_matrices, trig_times):
-        """Compute incoherent (2, 2)-only phase- and distance-marginalized logL.
-
-        Parameters
-        ----------
-        z_series : dict
-            Mapping ``ifo -> numpy.ndarray`` of mode inner-product slices.
-        z_start : dict
-            Mapping ``ifo -> float`` of slice start GPS times.
-        z_dt : dict
-            Mapping ``ifo -> float`` of slice sample spacings.
+        z_grid : numpy.ndarray
+            Complex mode inner products over sky grid and time offset grid.
         gram_matrices : dict
             Mapping ``ifo -> numpy.ndarray`` of Hermitian mode Gram matrices.
-        trig_times : dict
-            Mapping ``ifo -> float`` of un-slid trigger GPS times.
+        fp_mat : numpy.ndarray
+            Plus antenna patterns of shape ``(n_det, sky_points)``.
+        fc_mat : numpy.ndarray
+            Cross antenna patterns of shape ``(n_det, sky_points)``.
+        mode_indices : sequence of int, optional
+            Subset of mode indices to evaluate. Default is ``None`` (all modes).
 
         Returns
         -------
-        tuple
-            ``(total_logb, rho_incoh_22)``.
+        dict
+            Evidence and maximum-likelihood summary dictionary.
         """
-        i22 = self.idx_22
-        total_logb = 0.0
-        rho_incoh_sq = 0.0
-        for ifo in self.ifos:
-            z22 = _quadratic_interp_complex(
-                z_series[ifo][i22], z_start[ifo], z_dt[ifo], float(trig_times[ifo])
-            )
-            g22 = float(np.real(gram_matrices[ifo][i22, i22]))
-            if g22 <= 0.0:
-                continue
-            rho_sq = float(np.abs(z22) ** 2 / g22)
-            rho_incoh_sq += rho_sq
-            abs_z = np.abs(z22)
-            arg = abs_z * self.inv_dist
-            log_i0 = np.log(i0e(arg)) + arg
-            log_int = log_i0 - 0.5 * g22 * self.inv_dist_sq + self.log_w_dist
-            total_logb += float(logsumexp(log_int))
-        return total_logb, float(np.sqrt(max(0.0, rho_incoh_sq)))
+        idx = slice(None) if mode_indices is None else list(mode_indices)
+        ap = self.amp_plus if mode_indices is None else self.amp_plus[:, idx]
+        ac = self.amp_cross if mode_indices is None else self.amp_cross[:, idx]
+        pf = self.phase_factor if mode_indices is None else self.phase_factor[:, idx]
+        pf_conj = np.conj(pf)
+        z_sub = z_grid[..., idx]
 
-    @staticmethod
-    def _infer_slide_shifts(trig_times, slide_step, ref_ifo=None):
-        """Infer discrete per-IFO slide shifts aligning triggers near ref_time.
+        n_sky, n_dt = z_grid.shape[1], z_grid.shape[2]
+        alpha = np.zeros((n_sky, n_dt, self.iota_points, self.phi_points), dtype=np.float64)
+        beta = np.zeros_like(alpha)
+        h00 = np.zeros((n_sky, self.iota_points, self.phi_points), dtype=np.float64)
+        h11 = np.zeros_like(h00)
+        h01 = np.zeros_like(h00)
 
-        Parameters
-        ----------
-        trig_times : dict
-            Mapping ``ifo -> float`` of un-slid trigger GPS times.
-        slide_step : float or None
-            Discrete time-slide interval in seconds.
-        ref_ifo : str, optional
-            Reference interferometer key. Default is ``None``.
+        # Accumulate psi=0 and psi=pi/4 network inner products and Gram norms
+        for d_idx, ifo in enumerate(self.ifos):
+            gd = gram_matrices[ifo] if mode_indices is None else gram_matrices[ifo][np.ix_(idx, idx)]
+            w0_sj = fp_mat[d_idx][:, None, None] * ap[None] - 1j * fc_mat[d_idx][:, None, None] * ac[None]
+            w1_sj = fc_mat[d_idx][:, None, None] * ap[None] + 1j * fp_mat[d_idx][:, None, None] * ac[None]
+            alpha += np.real(np.einsum("sja,qa,ska->skjq", np.conj(w0_sj), pf_conj, z_sub[d_idx]))
+            beta += np.real(np.einsum("sja,qa,ska->skjq", np.conj(w1_sj), pf_conj, z_sub[d_idx]))
+            w0_sq = w0_sj[:, :, None, :] * pf[None, None]
+            w1_sq = w1_sj[:, :, None, :] * pf[None, None]
+            h00 += np.real(np.sum(np.conj(w0_sq) * np.einsum("ab,sjqb->sjqa", gd, w0_sq), axis=-1))
+            h11 += np.real(np.sum(np.conj(w1_sq) * np.einsum("ab,sjqb->sjqa", gd, w1_sq), axis=-1))
+            h01 += np.real(np.sum(np.conj(w0_sq) * np.einsum("ab,sjqb->sjqa", gd, w1_sq), axis=-1))
 
-        Returns
-        -------
-        tuple
-            ``(shifts_dict, ref_center_time)``.
-        """
-        ifos = list(trig_times.keys())
-        anchor = ref_ifo if (ref_ifo is not None and ref_ifo in trig_times) else ifos[-1]
-        ref_t = float(trig_times[anchor])
-        if slide_step is None or slide_step <= 0.0:
-            return {ifo: 0.0 for ifo in ifos}, ref_t
-        shifts = {}
-        for ifo in ifos:
-            dt_raw = float(trig_times[ifo]) - ref_t
-            shifts[ifo] = np.rint(dt_raw / float(slide_step)) * float(slide_step)
-        aligned = [float(trig_times[ifo]) - shifts[ifo] for ifo in ifos]
-        ref_center = float(np.mean(aligned))
-        return shifts, ref_center
+        # Rotate across polarization grid and marginalize over volumetric D_L^2 prior
+        c2 = self.cos2psi[None, None, None, :, None]
+        s2 = self.sin2psi[None, None, None, :, None]
+        x_full = c2 * alpha[..., None, :] + s2 * beta[..., None, :]
+        y_full = np.maximum(
+            (c2 * c2) * h00[:, None, :, None, :]
+            + (s2 * s2) * h11[:, None, :, None, :]
+            + (2.0 * c2 * s2) * h01[:, None, :, None, :],
+            1e-12,
+        )
+        max_rho_mf = float(np.sqrt(np.max(np.where(x_full > 0.0, (x_full * x_full) / y_full, 0.0))))
+
+        log_d = np.empty_like(x_full)
+        inv_d, inv_d2_half = self.inv_dist, 0.5 * self.inv_dist_sq
+        for s0 in range(0, n_sky, 64):
+            s1 = s0 + 64
+            li = x_full[s0:s1, ..., None] * inv_d - y_full[s0:s1, ..., None] * inv_d2_half + self.log_w_dist
+            lmax = np.max(li, axis=-1)
+            log_d[s0:s1] = lmax + np.log(np.sum(np.exp(li - lmax[..., None]), axis=-1))
+
+        log_post = (
+            log_d
+            + self.log_w_sky[:, None, None, None, None]
+            + self.log_w_dt[None, :, None, None, None]
+            + self.log_w_iota[None, None, :, None, None]
+            + self.log_w_psi[None, None, None, :, None]
+            + self.log_w_phi[None, None, None, None, :]
+        )
+        best_flat = int(np.argmax(log_d))
+        best_idx = np.unravel_index(best_flat, x_full.shape)
+        return {
+            "ln_B": float(logsumexp(log_post)),
+            "max_rho_mf": max_rho_mf,
+            "best_sky": int(best_idx[0]),
+            "best_dt": int(best_idx[1]),
+            "best_iota": int(best_idx[2]),
+        }
 
     def evaluate_candidate(
         self,
@@ -1012,188 +798,123 @@ class CoherentHMFollowup:
         high_freq_cutoff : float or dict
             High-frequency integration cutoff (Hz).
         slide_step : float, optional
-            Discrete time-slide interval in seconds. Used to align time-slid
-            triggers symmetrically with zero-lag triggers. Default is ``None``.
+            Discrete time-slide interval in seconds. Default is ``None``.
         stage4_stat : float, optional
-            Stage-4 ranking statistic. If ``tail_entry_floor`` is set and
-            ``stage4_stat < tail_entry_floor``, returns immediately without
-            re-evaluating. Default is ``None``.
+            Stage-4 ranking statistic. Returns immediately if outside
+            ``[tail_entry_floor, max_stat)``. Default is ``None``.
         ref_ifo : str, optional
-            Anchor interferometer name used when inferring discrete time slides.
-            Default is ``None`` (uses last IFO in ``trig_times``).
+            Anchor interferometer for discrete time slides. Default is ``None``.
 
         Returns
         -------
         dict
-            Summary dictionary containing ``evaluated``, ``ln_B_coh_hm``,
-            ``ln_B_coh_22``, ``ln_B_incoh_22``, ``delta_ln_B_coh22``,
-            ``delta_ln_B_hm``, ``delta_ln_B_total``, ``rho_coh_22``,
-            ``rho_incoh_22``, ``rho_null_22``, ``rho_coh_phys_22``,
-            ``rho_null_phys_22``, ``rho_coh_hm``, ``maxl_ra``, ``maxl_dec``,
-            ``maxl_cos_iota``, and (when ``stage4_stat`` is provided)
-            ``stat5`` and ``delta_stat``.
+            Summary dictionary with ``evaluated``, evidence ratios, coherent/null
+            SNR diagnostics, MAP extrinsic estimates, and ``stat5``/``delta_stat``.
         """
-        if (
-            self.tail_entry_floor is not None
-            and stage4_stat is not None
-            and float(stage4_stat) < self.tail_entry_floor
+        if stage4_stat is not None and (
+            (self.tail_entry_floor is not None and float(stage4_stat) < self.tail_entry_floor)
+            or (self.max_stat is not None and float(stage4_stat) >= self.max_stat)
         ):
-            return {
-                "evaluated": False,
-                "stat5": float(stage4_stat),
-                "delta_stat": 0.0,
+            return {"evaluated": False, "stat5": float(stage4_stat), "delta_stat": 0.0}
+
+        # Infer discrete per-IFO time-slide shifts identically on slide==0 and slide!=0
+        anchor = ref_ifo if (ref_ifo is not None and ref_ifo in trig_times) else self.ifos[-1]
+        ref_t = float(trig_times[anchor])
+        if slide_step is None or slide_step <= 0.0:
+            slide_shifts = {ifo: 0.0 for ifo in self.ifos}
+            ref_time = ref_t
+        else:
+            slide_shifts = {
+                ifo: np.rint((float(trig_times[ifo]) - ref_t) / float(slide_step)) * float(slide_step)
+                for ifo in self.ifos
             }
+            ref_time = float(np.mean([float(trig_times[ifo]) - slide_shifts[ifo] for ifo in self.ifos]))
 
-        slide_shifts, ref_time = self._infer_slide_shifts(
-            trig_times, slide_step, ref_ifo=ref_ifo
-        )
         z_series, z_start, z_dt, gram_matrices = self.compute_mode_inner_products(
-            basis_modes,
-            strain_fd,
-            psd_fd,
-            trig_times,
-            low_freq_cutoff,
-            high_freq_cutoff,
+            basis_modes, strain_fd, psd_fd, trig_times, low_freq_cutoff, high_freq_cutoff
         )
 
-        ln_b_incoh_22, rho_incoh_22 = self._incoherent_22_evidence(
-            z_series, z_start, z_dt, gram_matrices, trig_times
-        )
-
-        # Fast coarse sky-pruning pass via 2-polarization dominant-mode coherent bound
+        # Incoherent (2, 2) phase- and distance-marginalized baseline evidence
         i22 = self.idx_22
-        n_det = len(self.ifos)
-        g22_vec = np.array(
-            [np.real(gram_matrices[ifo][i22, i22]) for ifo in self.ifos],
-            dtype=np.float64,
-        )
-        _, logl_bound, _, _, _, _ = self._eval_22_sky_bound(
-            self.sky_ra,
-            self.sky_dec,
-            ref_time,
-            trig_times,
-            slide_shifts,
-            z_series,
-            z_start,
-            z_dt,
-            g22_vec,
-        )
-        max_bound = float(np.max(logl_bound))
-        active_idx = np.flatnonzero(logl_bound >= max_bound - self.sky_delta_logl_cut)
-        if len(active_idx) > self.max_active_sky:
-            top_order = np.argsort(logl_bound[active_idx])[::-1][: self.max_active_sky]
-            active_idx = active_idx[top_order]
-        elif len(active_idx) == 0:
-            active_idx = np.array([int(np.argmax(logl_bound))], dtype=np.int64)
+        ln_b_incoh_22, rho_incoh_sq = 0.0, 0.0
+        for ifo in self.ifos:
+            z22 = _quadratic_interp_complex(z_series[ifo][i22], z_start[ifo], z_dt[ifo], float(trig_times[ifo]))
+            g22 = float(np.real(gram_matrices[ifo][i22, i22]))
+            if g22 <= 0.0:
+                continue
+            rho_incoh_sq += float(np.abs(z22) ** 2 / g22)
+            arg = np.abs(z22) * self.inv_dist
+            ln_b_incoh_22 += float(
+                logsumexp(np.log(i0e(arg)) + arg - 0.5 * g22 * self.inv_dist_sq + self.log_w_dist)
+            )
+        rho_incoh_22 = float(np.sqrt(max(0.0, rho_incoh_sq)))
 
-        # 2-level greedy hierarchical sky refinement across top coarse islands (12 covers mirrors)
-        ra_act = self.sky_ra[active_idx]
-        dec_act = self.sky_dec[active_idx]
-        w_act = self.sky_weights[active_idx]
-        if len(ra_act) > 0 and self.sky_points >= 192:
-            step1 = np.sqrt(4.0 * np.pi / float(self.sky_points)) / 3.0
-            coarse_indices = np.argsort(logl_bound[active_idx])[::-1][
-                : min(12, len(active_idx))
-            ]
-            ra_act, dec_act, w_act = self._subdivide_pixels(
-                ra_act, dec_act, w_act, coarse_indices, step1
-            )
-            _, bound_l1, _, _, _, _ = self._eval_22_sky_bound(
-                ra_act,
-                dec_act,
-                ref_time,
-                trig_times,
-                slide_shifts,
-                z_series,
-                z_start,
-                z_dt,
-                g22_vec,
-            )
-            level1_indices = np.argsort(bound_l1)[::-1][: min(4, len(bound_l1))]
-            ra_act, dec_act, w_act = self._subdivide_pixels(
-                ra_act, dec_act, w_act, level1_indices, step1 / 3.0
-            )
+        # Evaluate antenna responses and complex mode inner products over sky x dt grid
+        delays = {
+            ifo: det.time_delay_from_earth_center(self.sky_ra, self.sky_dec, ref_time)
+            for ifo, det in self.detectors.items()
+        }
+        antenna_resp = {
+            ifo: self.detectors[ifo].antenna_pattern(self.sky_ra, self.sky_dec, 0.0, ref_time)
+            for ifo in self.ifos
+        }
+        fp_mat = np.stack([antenna_resp[ifo][0] for ifo in self.ifos], axis=0)
+        fc_mat = np.stack([antenna_resp[ifo][1] for ifo in self.ifos], axis=0)
+        tc_sky = np.mean([float(trig_times[ifo]) - slide_shifts[ifo] - delays[ifo] for ifo in self.ifos], axis=0)
 
-        rho_coh_22_sq_ref, _, delays_act, fp_act, fc_act, tc_act = (
-            self._eval_22_sky_bound(
-                ra_act,
-                dec_act,
-                ref_time,
-                trig_times,
-                slide_shifts,
-                z_series,
-                z_start,
-                z_dt,
-                g22_vec,
-            )
-        )
-        n_act = len(ra_act)
-        log_w_sky_act = np.log(w_act)
-
-        # Interpolate all M modes at refined active sky pixels x dt_grid: (N_d, S_act, K_dt, M)
-        n_dt = len(self.dt_grid)
-        n_modes = len(self.modes)
-        z_act = np.zeros((n_det, n_act, n_dt, n_modes), dtype=np.complex128)
+        z_grid = np.zeros((len(self.ifos), self.sky_points, len(self.dt_grid), len(self.modes)), dtype=np.complex128)
         for d_idx, ifo in enumerate(self.ifos):
-            t_query = (
-                tc_act[:, None]
-                + delays_act[ifo][:, None]
-                + self.dt_grid[None, :]
-                + slide_shifts[ifo]
-            )
-            z_ifo = z_series[ifo]
-            for mode_idx in range(n_modes):
-                z_act[d_idx, :, :, mode_idx] = _quadratic_interp_complex(
-                    z_ifo[mode_idx], z_start[ifo], z_dt[ifo], t_query
+            tq = tc_sky[:, None] + delays[ifo][:, None] + self.dt_grid[None, :] + slide_shifts[ifo]
+            for m_idx in range(len(self.modes)):
+                z_grid[d_idx, :, :, m_idx] = _quadratic_interp_complex(
+                    z_series[ifo][m_idx], z_start[ifo], z_dt[ifo], tq
                 )
 
-        res_hm = self._eval_grid_subset(
-            z_act, gram_matrices, fp_act, fc_act, log_w_sky_act, mode_indices=None
-        )
-        res_22 = self._eval_grid_subset(
-            z_act, gram_matrices, fp_act, fc_act, log_w_sky_act, mode_indices=(i22,)
-        )
+        res_hm = self._eval_grid_subset(z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=None)
+        res_22 = self._eval_grid_subset(z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=(i22,))
 
-        # Coherent / null SNR diagnostics
-        best_sky_local = int(res_hm["best_sky_local"])
-        rho_coh_22 = float(np.sqrt(max(0.0, float(np.max(rho_coh_22_sq_ref)))))
-        rho_null_22 = float(np.sqrt(max(0.0, rho_incoh_22**2 - rho_coh_22**2)))
+        # Compute 2-polarization coherent & null SNR via pycbc.events.coherent
+        s_best, k_best = res_22["best_sky"], res_22["best_dt"]
         rho_coh_phys_22 = float(res_22["max_rho_mf"])
-        rho_null_phys_22 = float(
-            np.sqrt(max(0.0, rho_incoh_22**2 - rho_coh_phys_22**2))
+        sigma_dict = {ifo: float(np.sqrt(max(1e-12, np.real(gram_matrices[ifo][i22, i22])))) for ifo in self.ifos}
+        proj_mat = get_projection_matrix(
+            {ifo: float(fp_mat[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
+            {ifo: float(fc_mat[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
+            sigma_dict,
         )
+        if np.all(np.isfinite(proj_mat)):
+            snr_dict = {
+                ifo: np.array([z_grid[d_i, s_best, k_best, i22] / sigma_dict[ifo]])
+                for d_i, ifo in enumerate(self.ifos)
+            }
+            rho_c22_arr, _, _, _ = coherent_snr(snr_dict, np.array([0]), -1.0, proj_mat)
+            rho_coh_22 = float(rho_c22_arr[0]) if len(rho_c22_arr) > 0 else 0.0
+        else:
+            rho_coh_22 = rho_coh_phys_22
+        rho_null_22 = float(np.sqrt(max(0.0, rho_incoh_22**2 - rho_coh_22**2)))
+        rho_null_phys_22 = float(np.sqrt(max(0.0, rho_incoh_22**2 - rho_coh_phys_22**2)))
 
+        # Tail-preserving Stage-5 ranking increment
         delta_coh22 = res_22["ln_B"] - ln_b_incoh_22
         delta_hm = res_hm["ln_B"] - res_22["ln_B"]
-
-        # Tail-preserving Stage-5 ranking statistic increment
-        if stage4_stat is not None and self.gap_cut is not None:
-            w_clean = float(
-                np.clip(self.gap_cut - (rho_incoh_22 - float(stage4_stat)), 0.0, 1.0)
-            )
-        else:
-            w_clean = 1.0
-        d_hm = max(0.0, delta_hm - self.hm_threshold)
+        w_clean = (
+            float(np.clip(self.gap_cut - (rho_incoh_22 - float(stage4_stat)), 0.0, 1.0))
+            if (stage4_stat is not None and self.gap_cut is not None)
+            else 1.0
+        )
         drho = rho_coh_phys_22 - rho_incoh_22
-        d_coh = max(0.0, drho - self.coh_threshold)
-        d_neg = max(0.0, (-drho) - self.incoh_threshold)
-        if n_det >= 3:
-            rho_null_eff = rho_null_22 / float(
-                np.sqrt(1.0 + (0.05 * rho_incoh_22) ** 2)
-            )
-            null3 = max(0.0, rho_null_eff - self.null3_threshold) ** 2
-        else:
-            null3 = 0.0
-
+        null3 = (
+            max(0.0, rho_null_22 / float(np.sqrt(1.0 + (0.05 * rho_incoh_22) ** 2)) - self.null3_threshold) ** 2
+            if len(self.ifos) >= 3
+            else 0.0
+        )
         delta_total = (
-            w_clean * (self.hm_weight * d_hm + self.coh_weight * d_coh)
-            - self.incoh_weight * d_neg
+            w_clean * (self.hm_weight * max(0.0, delta_hm - self.hm_threshold) + self.coh_weight * max(0.0, drho - self.coh_threshold))
+            - self.incoh_weight * max(0.0, (-drho) - self.incoh_threshold)
             - self.null3_weight * null3
         )
         if self.delta_stat_clip is not None:
-            delta_total = float(
-                np.clip(delta_total, self.delta_stat_clip[0], self.delta_stat_clip[1])
-            )
+            delta_total = float(np.clip(delta_total, self.delta_stat_clip[0], self.delta_stat_clip[1]))
 
         out = {
             "evaluated": True,
@@ -1209,8 +930,8 @@ class CoherentHMFollowup:
             "rho_coh_phys_22": rho_coh_phys_22,
             "rho_null_phys_22": rho_null_phys_22,
             "rho_coh_hm": res_hm["max_rho_mf"],
-            "maxl_ra": float(ra_act[best_sky_local]),
-            "maxl_dec": float(dec_act[best_sky_local]),
+            "maxl_ra": float(self.sky_ra[res_hm["best_sky"]]),
+            "maxl_dec": float(self.sky_dec[res_hm["best_sky"]]),
             "maxl_cos_iota": float(self.cos_iota[res_hm["best_iota"]]),
         }
         if stage4_stat is not None:
@@ -1220,119 +941,3 @@ class CoherentHMFollowup:
             out["stat5"] = stat5
             out["delta_stat"] = stat5 - float(stage4_stat)
         return out
-
-    def _eval_grid_subset(
-        self, z_act, gram_matrices, fp_act, fc_act, log_w_sky_act, mode_indices=None
-    ):
-        """Evaluate vectorized sky x dt x iota x psi x phi x D_L integral.
-
-        Parameters
-        ----------
-        z_act : numpy.ndarray
-            Complex mode inner products over active sky pixels and time grid.
-        gram_matrices : dict
-            Mapping ``ifo -> numpy.ndarray`` of Hermitian mode Gram matrices.
-        fp_act : numpy.ndarray
-            Plus antenna patterns over detectors and active sky pixels.
-        fc_act : numpy.ndarray
-            Cross antenna patterns over detectors and active sky pixels.
-        log_w_sky_act : numpy.ndarray
-            Prior log sky weights for active pixels.
-        mode_indices : sequence of int, optional
-            Subset of mode indices to evaluate. Default is ``None`` (all modes).
-
-        Returns
-        -------
-        dict
-            Evidence and maximum-likelihood summary dictionary.
-        """
-        # Select mode weights and inner products for full-HM or (2, 2)-only pass
-        if mode_indices is None:
-            idx = slice(None)
-            ap = self.amp_plus
-            ac = self.amp_cross
-            pf = self.phase_factor
-        else:
-            idx = list(mode_indices)
-            ap = self.amp_plus[:, idx]
-            ac = self.amp_cross[:, idx]
-            pf = self.phase_factor[:, idx]
-
-        pf_conj = np.conj(pf)
-        z_sub = z_act[..., idx]
-
-        alpha = np.zeros(
-            (z_act.shape[1], z_act.shape[2], self.iota_points, self.phi_points),
-            dtype=np.float64,
-        )
-        beta = np.zeros_like(alpha)
-        h00 = np.zeros(
-            (z_act.shape[1], self.iota_points, self.phi_points), dtype=np.float64
-        )
-        h11 = np.zeros_like(h00)
-        h01 = np.zeros_like(h00)
-
-        # Accumulate psi=0 and psi=pi/4 basis projections and quadratic norms across detectors
-        for d_idx, ifo in enumerate(self.ifos):
-            gd = (
-                gram_matrices[ifo][np.ix_(idx, idx)]
-                if mode_indices is not None
-                else gram_matrices[ifo]
-            )
-            fp_d = fp_act[d_idx]
-            fc_d = fc_act[d_idx]
-
-            w0_sj = (
-                fp_d[:, None, None] * ap[None, :, :]
-                - 1j * fc_d[:, None, None] * ac[None, :, :]
-            )
-            w1_sj = (
-                fc_d[:, None, None] * ap[None, :, :]
-                + 1j * fp_d[:, None, None] * ac[None, :, :]
-            )
-
-            alpha += np.real(
-                np.einsum("sja,qa,ska->skjq", np.conj(w0_sj), pf_conj, z_sub[d_idx])
-            )
-            beta += np.real(
-                np.einsum("sja,qa,ska->skjq", np.conj(w1_sj), pf_conj, z_sub[d_idx])
-            )
-
-            w0_sq = w0_sj[:, :, None, :] * pf[None, None, :, :]
-            w1_sq = w1_sj[:, :, None, :] * pf[None, None, :, :]
-            gw0 = np.einsum("ab,sjqb->sjqa", gd, w0_sq)
-            gw1 = np.einsum("ab,sjqb->sjqa", gd, w1_sq)
-            h00 += np.real(np.sum(np.conj(w0_sq) * gw0, axis=-1))
-            h11 += np.real(np.sum(np.conj(w1_sq) * gw1, axis=-1))
-            h01 += np.real(np.sum(np.conj(w0_sq) * gw1, axis=-1))
-
-        # Rotate into full polarization grid and marginalize over volumetric distance prior
-        c2 = self.cos2psi[None, None, None, :, None]
-        s2 = self.sin2psi[None, None, None, :, None]
-        x_full = c2 * alpha[..., None, :] + s2 * beta[..., None, :]
-        y_full = (
-            (c2 * c2) * h00[:, None, :, None, :]
-            + (s2 * s2) * h11[:, None, :, None, :]
-            + (2.0 * c2 * s2) * h01[:, None, :, None, :]
-        )
-        y_full = np.maximum(y_full, 1e-12)
-
-        rho_mf_sq = np.where(x_full > 0.0, (x_full * x_full) / y_full, 0.0)
-        max_rho_mf = float(np.sqrt(np.max(rho_mf_sq)))
-
-        log_weights = (
-            log_w_sky_act[:, None, None, None, None]
-            + self.log_w_dt[None, :, None, None, None]
-            + self.log_w_iota[None, None, :, None, None]
-            + self.log_w_psi[None, None, None, :, None]
-            + self.log_w_phi[None, None, None, None, :]
-        )
-        ln_b, best_sky_local, best_iota = self._marginalize_weighted_distance(
-            x_full, y_full, log_weights
-        )
-        return {
-            "ln_B": ln_b,
-            "max_rho_mf": max_rho_mf,
-            "best_sky_local": best_sky_local,
-            "best_iota": best_iota,
-        }

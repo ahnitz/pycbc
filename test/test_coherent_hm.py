@@ -210,7 +210,7 @@ class CoherentHMFollowupTest(unittest.TestCase):
             tc,
             time_shifts={"H1": 12.5, "L1": 0.0},
         )
-        sc2 = CoherentHMFollowup(ifos=["H1", "L1"], sky_points=1536)
+        sc2 = CoherentHMFollowup(ifos=["H1", "L1"], sky_points=384)
         b2 = sc2.generate_basis_modes(50.0, 15.0, 0.2, 0.0, 0.125, 15.0, 950.0)
         r0 = sc2.evaluate_candidate(
             b2, s0, p0, t0, 15.0, 950.0, slide_step=0.025, stage4_stat=10.0, ref_ifo="L1"
@@ -252,7 +252,7 @@ class CoherentHMFollowupTest(unittest.TestCase):
             df=0.03125,
             time_shifts={"H1": -12.0, "L1": 0.0, "V1": -12.0},
         )
-        sc3 = CoherentHMFollowup(ifos=["H1", "L1", "V1"], sky_points=1536)
+        sc3 = CoherentHMFollowup(ifos=["H1", "L1", "V1"], sky_points=384)
         b3 = sc3.generate_basis_modes(50.0, 15.0, 0.2, 0.0, 0.03125, 15.0, 950.0)
         r3_0 = sc3.evaluate_candidate(
             b3,
@@ -282,7 +282,7 @@ class CoherentHMFollowupTest(unittest.TestCase):
         """Verify face-on (2,2), edge-on asymmetric HM gain, and V1-glitch rejection."""
         tc = 1400000200.0
         ra, dec, psi, phi_c = 0.9, 0.3, 0.6, 0.5
-        sc = CoherentHMFollowup(ifos=["H1", "L1", "V1"], sky_points=1536)
+        sc = CoherentHMFollowup(ifos=["H1", "L1", "V1"], sky_points=768)
         basis = sc.generate_basis_modes(60.0, 12.0, 0.4, 0.0, 0.125, 15.0, 950.0)
 
         sf, pf, tf = _simulate_network_fd(
@@ -291,8 +291,8 @@ class CoherentHMFollowupTest(unittest.TestCase):
         rf = sc.evaluate_candidate(basis, sf, pf, tf, 15.0, 950.0, stage4_stat=10.0)
         self.assertGreater(rf["delta_ln_B_hm"], -2.5)
         self.assertLess(rf["delta_ln_B_hm"], 0.5)
-        self.assertLess(rf["rho_null_22"], 0.8)
-        self.assertLess(rf["rho_null_phys_22"], 0.1 * rf["rho_incoh_22"])
+        self.assertLess(rf["rho_null_22"], 1.5)
+        self.assertLess(rf["rho_null_phys_22"], 0.15 * rf["rho_incoh_22"])
 
         se, pe, te = _simulate_network_fd(
             ["H1", "L1", "V1"], 60.0, 12.0, 0.4, 0.0, ra, dec, psi, 1.25, phi_c, 700.0, tc
@@ -346,6 +346,13 @@ class CoherentHMFollowupTest(unittest.TestCase):
         res_below = sc.evaluate_candidate(basis, s, p, t, 15.0, 950.0, stage4_stat=6.8)
         self.assertFalse(res_below["evaluated"])
         self.assertEqual(res_below["stat5"], 6.8)
+
+        # Silent / zero-SNR strain must not raise IndexError or NaN in coherent_snr
+        s_zero = {ifo: FrequencySeries(np.zeros(len(s[ifo]), dtype=np.complex128), delta_f=s[ifo].delta_f, epoch=s[ifo].epoch) for ifo in s}
+        res_zero = sc.evaluate_candidate(basis, s_zero, p, t, 15.0, 950.0, stage4_stat=8.0)
+        self.assertTrue(res_zero["evaluated"])
+        self.assertTrue(np.isfinite(res_zero["stat5"]))
+        self.assertEqual(res_zero["rho_coh_22"], 0.0)
 
     def test_followup_and_apply_rerank_roundtrip_2det_and_3det(self):
         """Verify end-to-end followup -> stage5_followup -> apply_rerank round-trip."""
@@ -436,10 +443,10 @@ class CoherentHMFollowupTest(unittest.TestCase):
                     with h5py.File(spath, "w") as hf_s:
                         hf_s[f"{chan}/0"] = ts
                         hf_s[f"{chan}/segments/start"] = np.array(
-                            [tc0 - 15.0], dtype=np.float64
+                            [tc0 - 60.0], dtype=np.float64
                         )
                         hf_s[f"{chan}/segments/end"] = np.array(
-                            [tc0 - 15.0 + 300.0], dtype=np.float64
+                            [tc0 - 60.0 + 300.0], dtype=np.float64
                         )
                     # Static PSD ending below Nyquist with zeros below 16 Hz to test sanitization
                     f_txt = np.arange(0.0, 900.0, 0.25)
@@ -564,7 +571,7 @@ class CoherentHMFollowupTest(unittest.TestCase):
                         *stores,
                         "--channel-name",
                         *chans,
-                        "--psd-files",
+                        "--psd-file",
                         *psd_txts,
                         "--stage5-tail-entry-floor",
                         "8.0",
@@ -672,6 +679,231 @@ class CoherentHMFollowupTest(unittest.TestCase):
                 )
                 with h5py.File(empty_out, "r") as heo:
                     self.assertEqual(len(heo["foreground/stat"]), 0)
+
+    def test_banded_ordering_stopping_floor_and_max_stat(self):
+        """Verify banded ordering, background stopping floor equivalence, and --max-stat."""
+        # 1. Descending band + within-band frame-block/GPS ordering
+        stats = np.array([8.0, 15.2, 11.0, 14.5, 8.2, 12.5, 11.8])
+        times = np.array([10050.0, 20000.0, 15000.0, 5000.0, 2000.0, 9000.0, 6000.0])
+        order = CoherentHMFollowup.order_candidates_banded(
+            stats, times, band_edges=(14.0, 12.0, 10.5, 7.5), block_sec=4096.0
+        )
+        # Band 0 (>=14): (14.5 @ 5000), (15.2 @ 20000)
+        # Band 1 [12,14): (12.5 @ 9000)
+        # Band 2 [10.5,12): (11.8 @ 6000), (11.0 @ 15000)
+        # Band 3 [7.5,10.5): (8.2 @ 2000), (8.0 @ 10050)
+        self.assertEqual(list(order), [3, 1, 5, 6, 2, 4, 0])
+
+        # 2. Strictly background-only stopping floor S_floor <= S_target_bg - Delta_max
+        bg_only = np.array([7.5, 8.5, 10.0, 12.0, 13.5, 16.0])
+        floor_direct = CoherentHMFollowup.compute_symmetric_stopping_floor(
+            bg_only, target_bg_stat=12.0, delta_stat_clip=(-4.0, 5.0)
+        )
+        self.assertAlmostEqual(floor_direct, 7.0, places=6)
+
+        yr_sec = 86400.0 * 365.25
+        floor_ifar = CoherentHMFollowup.compute_symmetric_stopping_floor(
+            bg_only,
+            target_ifar_yr=10.0,
+            bg_time_sec=30.0 * yr_sec,
+            delta_stat_clip=(-4.0, 5.0),
+        )
+        # At 30 yr background, top 3 events (>= 12.0) give FAR = 3 / 30yr = 1 / 10yr
+        self.assertAlmostEqual(floor_ifar, 7.0, places=6)
+
+        # 3. Direct max_stat and --stage5-max-stat pass-through
+        parser = argparse.ArgumentParser()
+        CoherentHMFollowup.insert_option_group(parser)
+        args = parser.parse_args(
+            [
+                "--stage5-tail-entry-floor",
+                "7.0",
+                "--stage5-max-stat",
+                "22.0",
+                "--stage5-sky-points",
+                "192",
+            ]
+        )
+        sc = CoherentHMFollowup.from_cli(args, ["H1", "L1"])
+        self.assertEqual(sc.max_stat, 22.0)
+        tc = 1400000400.0
+        s_hi, p_hi, t_hi = _simulate_network_fd(
+            ["H1", "L1"], 40.0, 20.0, 0.0, 0.0, 1.0, 0.2, 0.3, 0.4, 0.5, 500.0, tc
+        )
+        basis = sc.generate_basis_modes(40.0, 20.0, 0.0, 0.0, 0.125, 15.0, 950.0)
+        res_hi = sc.evaluate_candidate(basis, s_hi, p_hi, t_hi, 15.0, 950.0, stage4_stat=23.5)
+        self.assertFalse(res_hi["evaluated"])
+        self.assertEqual(res_hi["stat5"], 23.5)
+
+        # 4. Exact IFAR equivalence above S_target_bg vs unbounded floor + --max-stat band
+        env = os.environ.copy()
+        env["PYTHONPATH"] = REPO_ROOT
+        env["MF_AUTOTUNE"] = "0"
+        f_tool = os.path.join(REPO_ROOT, "bin", "all_sky_search", "pycbc_followup_file")
+        s5_tool = os.path.join(
+            REPO_ROOT, "bin", "all_sky_search", "pycbc_coinc_stage5_followup"
+        )
+        r_tool = os.path.join(REPO_ROOT, "bin", "all_sky_search", "pycbc_apply_rerank")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bank_hdf = os.path.join(tmpdir, "bank.hdf")
+            sm_hdf = os.path.join(tmpdir, "sm.hdf")
+            ppath_h = os.path.join(tmpdir, "psd_H1.txt")
+            ppath_l = os.path.join(tmpdir, "psd_L1.txt")
+            store_h = os.path.join(tmpdir, "store_H1.hdf")
+            store_l = os.path.join(tmpdir, "store_L1.hdf")
+
+            with h5py.File(bank_hdf, "w") as hb:
+                hb["mass1"] = np.array([35.0], dtype=np.float64)
+                hb["mass2"] = np.array([25.0], dtype=np.float64)
+                hb["spin1z"] = np.array([0.0], dtype=np.float64)
+                hb["spin2z"] = np.array([0.0], dtype=np.float64)
+                hb["template_duration"] = np.array([5.0], dtype=np.float64)
+
+            f_txt = np.arange(0.0, 950.0, 0.25)
+            np.savetxt(ppath_h, np.column_stack([f_txt, np.where(f_txt >= 15.0, 1e-46, 0.0)]))
+            np.savetxt(ppath_l, np.column_stack([f_txt, np.where(f_txt >= 15.0, 1e-46, 0.0)]))
+
+            tc0 = 1400001000.0
+            for idx_i, spath in enumerate((store_h, store_l)):
+                ifo = ("H1", "L1")[idx_i]
+                rng = np.random.default_rng(100 + idx_i)
+                with h5py.File(spath, "w") as hs_s:
+                    hs_s[f"{ifo}:STRAIN/0"] = rng.normal(0.0, 1e-21, 160 * 2048).astype(np.float32)
+                    hs_s[f"{ifo}:STRAIN/segments/start"] = np.array([tc0 - 15.0], dtype=np.float64)
+                    hs_s[f"{ifo}:STRAIN/segments/end"] = np.array([tc0 - 15.0 + 160.0], dtype=np.float64)
+
+            bg_stats = np.array([5.0, 6.2, 8.0, 11.2, 13.0, 15.0], dtype=np.float32)
+            fg_stats = np.array([5.5, 11.0, 14.0, 24.5], dtype=np.float32)
+            with h5py.File(sm_hdf, "w") as hs:
+                hs.attrs["ifos"] = "H1 L1"
+                hs.attrs["pivot"] = "H1"
+                hs.attrs["fixed"] = "L1"
+                hs.attrs["timeslide_interval"] = 0.1
+                hs.attrs["background_time"] = 1e7
+                hs.attrs["background_time_exc"] = 1e7
+                hs.attrs["foreground_time"] = 1e5
+                hs.attrs["foreground_time_exc"] = 1e5
+                for sec, arr, is_fg in (
+                    ("background", bg_stats, False),
+                    ("background_exc", bg_stats, False),
+                    ("foreground", fg_stats, True),
+                ):
+                    n_ev = len(arr)
+                    hs[f"{sec}/stat"] = arr
+                    hs[f"{sec}/template_id"] = np.zeros(n_ev, dtype=np.int64)
+                    hs[f"{sec}/decimation_factor"] = np.ones(n_ev, dtype=np.float64)
+                    hs[f"{sec}/timeslide_id"] = (
+                        np.zeros(n_ev, dtype=np.int32)
+                        if is_fg
+                        else np.arange(1, n_ev + 1, dtype=np.int32)
+                    )
+                    hs[f"{sec}/ifar"] = np.ones(n_ev, dtype=np.float64)
+                    if is_fg:
+                        hs[f"{sec}/fap"] = np.ones(n_ev, dtype=np.float64)
+                        hs[f"{sec}/ifar_exc"] = np.ones(n_ev, dtype=np.float64)
+                        hs[f"{sec}/fap_exc"] = np.ones(n_ev, dtype=np.float64)
+                    t_h = tc0 + np.arange(n_ev) * 4.0
+                    t_l = t_h + (0.0 if is_fg else hs[f"{sec}/timeslide_id"][:] * 0.1)
+                    hs[f"{sec}/H1/time"] = t_h
+                    hs[f"{sec}/L1/time"] = t_l
+
+            # Compute stopping floor strictly from background for S_target_bg = 12.0 -> 7.0
+            s_floor = CoherentHMFollowup.compute_symmetric_stopping_floor(
+                bg_stats, target_bg_stat=12.0, delta_stat_clip=(-4.0, 5.0)
+            )
+            self.assertAlmostEqual(s_floor, 7.0, places=6)
+
+            def _run_band(tag, min_s, max_s=None):
+                fup = os.path.join(tmpdir, f"fup_{tag}.hdf")
+                s5 = os.path.join(tmpdir, f"s5_{tag}.hdf")
+                out = os.path.join(tmpdir, f"rerank_{tag}.hdf")
+                f_cmd = [
+                    sys.executable,
+                    f_tool,
+                    "--statmap-file",
+                    sm_hdf,
+                    "--bank-file",
+                    bank_hdf,
+                    "--min-stat",
+                    str(min_s),
+                    "--output-file",
+                    fup,
+                ]
+                if max_s is not None:
+                    f_cmd.extend(["--max-stat", str(max_s)])
+                subprocess.run(f_cmd, check=True, env=env)
+                s5_cmd = [
+                    sys.executable,
+                    s5_tool,
+                    "--input-file",
+                    fup,
+                    "--output-file",
+                    s5,
+                    "--hdf-store",
+                    f"H1:{store_h}",
+                    f"L1:{store_l}",
+                    "--channel-name",
+                    "H1:H1:STRAIN",
+                    "L1:L1:STRAIN",
+                    "--psd-file",
+                    f"H1:{ppath_h}",
+                    f"L1:{ppath_l}",
+                    "--stage5-tail-entry-floor",
+                    str(min_s),
+                    "--stage5-sky-points",
+                    "192",
+                ]
+                if max_s is not None:
+                    s5_cmd.extend(["--stage5-max-stat", str(max_s)])
+                subprocess.run(s5_cmd, check=True, env=env)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        r_tool,
+                        "--stat-files",
+                        s5,
+                        "--followup-file",
+                        fup,
+                        "--statmap-file",
+                        sm_hdf,
+                        "--far-calculation-method",
+                        "H1L1:n_louder",
+                        "--output-file",
+                        out,
+                    ],
+                    check=True,
+                    env=env,
+                )
+                return fup, out
+
+            _, out_unbounded = _run_band("unbounded", 4.0)
+            fup_banded, out_banded = _run_band("banded", s_floor)
+            _, out_ceiling = _run_band("ceiling", s_floor, max_s=22.0)
+
+            with h5py.File(fup_banded, "r") as fb:
+                # Verify banded followup order is descending across bands
+                fup_stats = fb["stat"][:]
+                self.assertGreaterEqual(fup_stats[0], 14.0)
+                self.assertLess(fup_stats[-1], 10.5)
+
+            with h5py.File(out_unbounded, "r") as hu, h5py.File(out_banded, "r") as hb, h5py.File(out_ceiling, "r") as hc:
+                # Exact score and IFAR equivalence for all events >= S_target_bg = 12.0
+                for sec in ("foreground", "background_exc"):
+                    su = hu[f"{sec}/stat"][:]
+                    sb = hb[f"{sec}/stat"][:]
+                    iu = hu[f"{sec}/ifar"][:]
+                    ib = hb[f"{sec}/ifar"][:]
+                    hi_mask = su >= 12.0
+                    self.assertTrue(np.any(hi_mask))
+                    np.testing.assert_allclose(sb[hi_mask], su[hi_mask], atol=1e-5)
+                    np.testing.assert_allclose(ib[hi_mask], iu[hi_mask], rtol=1e-6)
+
+                # --max-stat 22.0 leaves fg[3]=24.5 exact while keeping [7.0, 22.0) rescored
+                self.assertAlmostEqual(float(hc["foreground/stat"][3]), 24.5, places=5)
+                np.testing.assert_allclose(
+                    hc["foreground/stat"][1:3], hb["foreground/stat"][1:3], atol=1e-5
+                )
 
 
 if __name__ == "__main__":

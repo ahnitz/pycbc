@@ -10,6 +10,7 @@ import logging
 import numpy
 
 import pycbc
+from pycbc.events.coherent_hm import CoherentHMFollowup
 from pycbc.io import HFile
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,15 @@ parser.add_argument("--bank-file", help="HDF format template bank file")
 parser.add_argument(
     "--min-stat",
     type=float,
-    help="Minimum statistic value to follow up (inclusive)",
+    default=None,
+    help="Minimum statistic value to follow up (inclusive). Default is None.",
+)
+parser.add_argument(
+    "--max-stat",
+    type=float,
+    default=None,
+    help="Optional upper statistic cutoff; triggers with stat >= --max-stat "
+    "are excluded from followup and passed through unchanged. Default is None.",
 )
 parser.add_argument(
     "--foreground-only",
@@ -106,8 +115,13 @@ for k in sfile:
     value["template_id"] = template
     value["stat"] = sfile[k]["stat"][:]
 
-    if args.min_stat is not None:
-        keep = sfile[k]["stat"][:] >= args.min_stat
+    if args.min_stat is not None or args.max_stat is not None:
+        sec_stat = sfile[k]["stat"][:]
+        keep = numpy.ones(n_rows, dtype=bool)
+        if args.min_stat is not None:
+            keep &= sec_stat >= args.min_stat
+        if args.max_stat is not None:
+            keep &= sec_stat < args.max_stat
         keep_masks[k] = keep
         value = value[keep]
 
@@ -120,6 +134,13 @@ else:
 
 if len(values) > 0:
     values, invmap = numpy.unique(values, return_inverse=True)
+    band_order = CoherentHMFollowup.order_candidates_banded(
+        values["stat"], values["time"]
+    )
+    values = values[band_order]
+    inv_lookup = numpy.empty(len(band_order), dtype=invmap.dtype)
+    inv_lookup[band_order] = numpy.arange(len(band_order), dtype=invmap.dtype)
+    invmap = inv_lookup[invmap]
 else:
     invmap = numpy.zeros(0, dtype=numpy.int64)
 logger.info("%s triggers to follow up", len(values))
@@ -142,7 +163,7 @@ f["offsets"] = offsets
 f["times"] = times
 f["stat"] = values["stat"]
 
-if args.min_stat is not None:
+if args.min_stat is not None or args.max_stat is not None:
     for sec, keep in keep_masks.items():
         f[f"keep_mask/{sec}"] = keep
 
