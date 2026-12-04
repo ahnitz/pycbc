@@ -22,20 +22,20 @@ parser.add_argument(
 )
 parser.add_argument("--bank-file", help="HDF format template bank file")
 parser.add_argument(
-    "--min-stat", type=float, help="Minimum statistic value to follow up"
+    "--min-stat",
+    type=float,
+    help="Minimum statistic value to follow up (inclusive)",
 )
 parser.add_argument(
     "--foreground-only",
     action="store_true",
-    help="Only make an followup input file which contains zerolag candidates",
+    help="Only make a followup input file which contains zerolag candidates",
 )
 parser.add_argument("--output-file")
 
 args = parser.parse_args()
 pycbc.init_logging(args.verbose)
 
-# Currently this expects the 2-ifo format, but the output file format
-# should be ok for multi-ifo as well
 bank = HFile(args.bank_file, "r")
 sfile = HFile(args.statmap_file, "r")
 
@@ -48,11 +48,13 @@ else:
     fixed = sfile.attrs["fixed"]
     ifos = sfile.attrs["ifos"].split(" ")
 
-slide = sfile.attrs["timeslide_interval"]
+slide = float(sfile.attrs["timeslide_interval"])
 
 odtype = [(ifo, numpy.float64) for ifo in ifos]
+tdtype = [(f"t_{ifo}", numpy.float64) for ifo in ifos]
 dtype = [
     *odtype,
+    *tdtype,
     ("time", numpy.float64),
     ("template_id", numpy.uint64),
     ("stat", numpy.float32),
@@ -64,58 +66,91 @@ if args.foreground_only:
 else:
     sections = ["background", "background_exc", "foreground"]
 
+present_sections = []
 values = []
+keep_masks = {}
 for k in sfile:
-    if k in sections:
-        if "detector_1" in sfile.attrs:
-            tpivot = sfile[k]["time1"][:].astype(numpy.float64)
-            tfixed = sfile[k]["time2"][:].astype(numpy.float64)
-        else:
-            tpivot = sfile[k][pivot]["time"][:].astype(numpy.float64)
-            tfixed = sfile[k][fixed]["time"][:].astype(numpy.float64)
+    if k not in sections:
+        continue
+    present_sections.append(k)
+    raw_times = {}
+    if "detector_1" in sfile.attrs:
+        raw_times[pivot] = sfile[k]["time1"][:].astype(numpy.float64)
+        raw_times[fixed] = sfile[k]["time2"][:].astype(numpy.float64)
+    else:
+        for ifo in ifos:
+            raw_times[ifo] = sfile[k][ifo]["time"][:].astype(numpy.float64)
 
-        template = sfile[k]["template_id"][:]
+    template = sfile[k]["template_id"][:]
+    n_rows = len(template)
+    value = numpy.zeros(n_rows, dtype=dtype)
+    for ifo in ifos:
+        value[f"t_{ifo}"] = raw_times[ifo]
 
-        value = numpy.zeros(len(tpivot), dtype=dtype)
-
-        if k != "foreground":
-            tfixed += sfile[k]["timeslide_id"][:] * slide
+    slid_times = {ifo: raw_times[ifo].copy() for ifo in ifos}
+    if k != "foreground" and n_rows > 0:
+        if len(ifos) == 2:
+            ts_shift = sfile[k]["timeslide_id"][:] * slide
+            slid_times[fixed] += ts_shift
+            value[fixed] = -ts_shift
+        elif slide > 0.0:
             for ifo in ifos:
                 if ifo == pivot:
                     continue
-                value[ifo] = -sfile[k]["timeslide_id"][:] * slide
+                shift = numpy.rint((raw_times[ifo] - raw_times[pivot]) / slide) * slide
+                slid_times[ifo] = raw_times[ifo] - shift
+                value[ifo] = shift
 
-        value["time"] = 0.5 * (tpivot + tfixed)
-        value["template_id"] = template
-        value["stat"] = sfile[k]["stat"][:]
+    if n_rows > 0:
+        value["time"] = numpy.mean([slid_times[ifo] for ifo in ifos], axis=0)
+    value["template_id"] = template
+    value["stat"] = sfile[k]["stat"][:]
 
-        if args.min_stat:
-            keep = sfile[k]["stat"][:] > args.min_stat
-            value = value[keep]
+    if args.min_stat is not None:
+        keep = sfile[k]["stat"][:] >= args.min_stat
+        keep_masks[k] = keep
+        value = value[keep]
 
-        values.append(value)
+    values.append(value)
 
-# Compress to only the unique candidates (as there is overlap due to the
-# multiple background types)
-values = numpy.concatenate(values)
-values, invmap = numpy.unique(values, return_inverse=True)
+if len(values) > 0:
+    values = numpy.concatenate(values)
+else:
+    values = numpy.zeros(0, dtype=dtype)
+
+if len(values) > 0:
+    values, invmap = numpy.unique(values, return_inverse=True)
+else:
+    invmap = numpy.zeros(0, dtype=numpy.int64)
 logger.info("%s triggers to follow up", len(values))
 
 f = HFile(args.output_file, "w")
 f["inverse"] = invmap
-f.attrs["sections"] = sections
+f.attrs["sections"] = present_sections
+f.attrs["ifos"] = " ".join(ifos)
+f.attrs["pivot"] = pivot
+f.attrs["fixed"] = fixed
+f.attrs["timeslide_interval"] = slide
 f["time"] = values["time"]
 
 offsets = numpy.zeros(len(values), dtype=odtype)
+times = numpy.zeros(len(values), dtype=odtype)
 for ifo in ifos:
     offsets[ifo] = values[ifo]
+    times[ifo] = values[f"t_{ifo}"]
 f["offsets"] = offsets
+f["times"] = times
 f["stat"] = values["stat"]
+
+if args.min_stat is not None:
+    for sec, keep in keep_masks.items():
+        f[f"keep_mask/{sec}"] = keep
 
 wdtype = [(k, numpy.float64) for k in bank]
 wparam = numpy.zeros(len(values), dtype=wdtype)
-for k in bank:
-    wparam[k] = bank[k][:][values["template_id"]]
+if len(values) > 0:
+    for k in bank:
+        wparam[k] = bank[k][:][values["template_id"]]
 
 f["waveparams"] = wparam
 

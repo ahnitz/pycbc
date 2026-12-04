@@ -888,7 +888,37 @@ def rerank_coinc_followup(
     tags=None,
     injection_file=None,
     ranking_file=None,
+    ifos=None,
 ):
+    """Schedule Stage-5 followup reranking jobs on a statmap file if enabled.
+
+    Parameters
+    ----------
+    workflow : pycbc.workflow.Workflow
+        Active PyCBC workflow instance.
+    statmap_file : pycbc.workflow.File
+        Input statmap HDF file produced by coincidence significance.
+    bank_file : pycbc.workflow.File
+        Template bank HDF file.
+    out_dir : str
+        Workflow output directory for intermediate and reranked files.
+    tags : list of str, optional
+        Workflow configuration tags. Default is ``None``.
+    injection_file : pycbc.workflow.File, optional
+        Injection file to apply for injection reranking runs. Default is ``None``.
+    ranking_file : pycbc.workflow.File, optional
+        Reranked background statmap file used to assign injection IFARs.
+        Default is ``None``.
+    ifos : sequence of str, optional
+        Detector names in this coincidence combination. Default is ``None``
+        (uses ``workflow.ifos``).
+
+    Returns
+    -------
+    pycbc.workflow.File
+        Reranked statmap file, or ``statmap_file`` unchanged when
+        ``[workflow-rerank]`` is not configured.
+    """
     if tags is None:
         tags = []
 
@@ -897,9 +927,18 @@ def rerank_coinc_followup(
         return statmap_file
     logger.info("Setting up reranking of candidates")
 
-    # Generate reduced data files (maybe this could also be used elsewhere?)
+    coinc_ifos = list(ifos) if ifos is not None else list(workflow.ifos)
+    if not hasattr(workflow, "_rerank_strain_stores"):
+        workflow._rerank_strain_stores = {}
+
+    # Generate reduced data files once per (ifo, injection_file)
+    inj_key = str(injection_file) if injection_file is not None else None
     stores = FileList([])
-    for ifo in workflow.ifos:
+    for ifo in coinc_ifos:
+        cache_key = (ifo, inj_key)
+        if cache_key in workflow._rerank_strain_stores:
+            stores.append(workflow._rerank_strain_stores[cache_key])
+            continue
         node = Executable(
             workflow.cp,
             "strain_data_reduce",
@@ -913,6 +952,7 @@ def rerank_coinc_followup(
             node.add_input_opt("--injection-file", injection_file)
 
         fil = node.new_output_file_opt(workflow.analysis_time, ".hdf", "--output-file")
+        workflow._rerank_strain_stores[cache_key] = fil
         stores.append(fil)
         workflow += node
 
@@ -920,7 +960,7 @@ def rerank_coinc_followup(
     node = Executable(
         workflow.cp,
         "rerank_trigger_input",
-        ifos=workflow.ifos,
+        ifos=coinc_ifos,
         out_dir=out_dir,
         tags=tags,
     ).create_node()
@@ -934,7 +974,7 @@ def rerank_coinc_followup(
         workflow.cp.get_opt_tags("workflow-rerank", "parallelization-factor", tags)
     )
     exe = Executable(
-        workflow.cp, "coinc_followup", ifos=workflow.ifos, out_dir=out_dir, tags=tags
+        workflow.cp, "coinc_followup", ifos=coinc_ifos, out_dir=out_dir, tags=tags
     )
 
     stat_files = FileList([])
@@ -951,7 +991,7 @@ def rerank_coinc_followup(
         stat_files += node.output_files
 
     exe = Executable(
-        workflow.cp, "rerank_coincs", ifos=workflow.ifos, out_dir=out_dir, tags=tags
+        workflow.cp, "rerank_coincs", ifos=coinc_ifos, out_dir=out_dir, tags=tags
     )
     node = exe.create_node()
     node.add_input_list_opt("--stat-files", stat_files)

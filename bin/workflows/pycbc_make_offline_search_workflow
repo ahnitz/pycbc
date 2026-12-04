@@ -385,7 +385,7 @@ for ifocomb in ifo_combos(ifo_ids.keys()):
     # Optionally perform follow-up on triggers and rerank the candidates
     # Returns the input file if not enabled.
     no_fg_exc_files[ordered_ifo_list] = wf.rerank_coinc_followup(
-        workflow, bg_file, hdfbank, output_dir, tags=ctagcomb
+        workflow, bg_file, hdfbank, output_dir, tags=ctagcomb, ifos=ifocomb
     )
 
 # Are we analysing single-detector candidates?
@@ -979,6 +979,7 @@ for inj_file, tag in zip(inj_files, inj_tags, strict=True):
             tags=ctagcomb,
             injection_file=inj_file,
             ranking_file=final_bg_files[ordered_ifo_list],
+            ifos=ifocomb,
         )
 
         inj_coinc[ordered_ifo_list] = curr_out

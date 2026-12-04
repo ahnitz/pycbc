@@ -1,0 +1,821 @@
+#!/usr/bin/env python
+# Copyright (C) 2026 Alexander Harvey Nitz
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 3 of the License, or (at your
+# option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+"""Stage-5 coherent + higher-order-mode sky-marginalized coinc followup."""
+
+import argparse
+from collections import OrderedDict
+import logging
+import os
+
+os.environ.setdefault("MF_AUTOTUNE", "0")
+
+import h5py
+import numpy as np
+
+import pycbc
+from pycbc.events.coherent_hm import CoherentHMFollowup
+from pycbc.filter import highpass, resample_to_delta_t
+from pycbc.frame import read_frame, read_store
+from pycbc.inject import InjectionSet
+from pycbc.io import HFile
+from pycbc.psd import from_txt, welch
+from pycbc.strain import gate_data
+from pycbc.strain.gate import gate_and_paint_multi
+from pycbc.types import FrequencySeries, TimeSeries
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_ifo_mapping(items, default_ifos):
+    """Parse ``IFO:VALUE`` or ordered ``VALUE`` CLI lists into ``{ifo: list}``.
+
+    Parameters
+    ----------
+    items : list of str or None
+        Raw command-line items.
+    default_ifos : sequence of str
+        Ordered detector names used when items omit an ``IFO:`` prefix.
+
+    Returns
+    -------
+    dict
+        Mapping ``ifo -> list of str``.
+    """
+    if not items:
+        return {}
+    mapping = {}
+    bare = []
+    for raw in items:
+        if ":" in raw and raw.split(":", 1)[0] in default_ifos:
+            ifo, val = raw.split(":", 1)
+            mapping.setdefault(ifo, []).append(val)
+        else:
+            bare.append(raw)
+    if bare:
+        if len(bare) == len(default_ifos) and not mapping:
+            for ifo, val in zip(default_ifos, bare, strict=True):
+                mapping[ifo] = [val]
+        else:
+            for ifo in default_ifos:
+                mapping.setdefault(ifo, bare)
+    return mapping
+
+
+def _parse_ifo_floats(items, default_ifos, fallback):
+    """Parse float or ``IFO:FLOAT`` CLI arguments into ``{ifo: float}``.
+
+    Parameters
+    ----------
+    items : list of str or None
+        Raw command-line float specifications.
+    default_ifos : sequence of str
+        Ordered detector names.
+    fallback : float
+        Default value assigned to detectors omitted from ``items``.
+
+    Returns
+    -------
+    dict
+        Mapping ``ifo -> float``.
+    """
+    out = {ifo: float(fallback) for ifo in default_ifos}
+    if not items:
+        return out
+    for raw in items:
+        if ":" in raw:
+            ifo, val = raw.split(":", 1)
+            out[ifo] = float(val)
+        else:
+            val = float(raw)
+            for ifo in default_ifos:
+                out[ifo] = val
+    return out
+
+
+def _parse_lcf(path):
+    """Parse LAL cache file into sorted ``(start, end, filepath)`` entries.
+
+    Parameters
+    ----------
+    path : str
+        Path to a LAL cache file.
+
+    Returns
+    -------
+    list of tuple
+        Sorted ``(start_gps, end_gps, uri)`` tuples.
+    """
+    entries = []
+    with open(path, "r") as handle:
+        for line in handle:
+            parts = line.strip().split()
+            if len(parts) < 5:
+                continue
+            t0 = int(parts[2])
+            dur = int(parts[3])
+            uri = parts[4].replace("file://localhost", "")
+            entries.append((t0, t0 + dur, uri))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _load_gates(gate_map):
+    """Load gating arrays ``(time, width, pad)`` per IFO from HDF or text files.
+
+    Parameters
+    ----------
+    gate_map : dict
+        Mapping ``ifo -> list of str`` of gating file paths.
+
+    Returns
+    -------
+    dict
+        Mapping ``ifo -> (times, widths, pads)`` sorted by GPS time.
+    """
+    gates = {}
+    for ifo, paths in gate_map.items():
+        gt_all, gw_all, gp_all = [], [], []
+        for path in paths:
+            if path.endswith((".hdf", ".h5")):
+                with h5py.File(path, "r") as hf:
+                    gpath = f"{ifo}/gating/auto"
+                    if gpath in hf and "time" in hf[gpath]:
+                        gt_all.append(hf[f"{gpath}/time"][:].astype(np.float64))
+                        gw_all.append(hf[f"{gpath}/width"][:].astype(np.float64))
+                        gp_all.append(hf[f"{gpath}/pad"][:].astype(np.float64))
+            else:
+                arr = np.loadtxt(path, ndmin=2)
+                if arr.shape[0] > 0 and arr.shape[1] >= 3:
+                    gt_all.append(arr[:, 0].astype(np.float64))
+                    gw_all.append(arr[:, 1].astype(np.float64))
+                    gp_all.append(arr[:, 2].astype(np.float64))
+        if gt_all:
+            gt = np.concatenate(gt_all)
+            gw = np.concatenate(gw_all)
+            gp = np.concatenate(gp_all)
+            order = np.argsort(gt)
+            gates[ifo] = (gt[order], gw[order], gp[order])
+        else:
+            empty = np.zeros(0, dtype=np.float64)
+            gates[ifo] = (empty, empty, empty)
+    return gates
+
+
+def _load_psd_sources(psd_map, sample_rate):
+    """Open HDF PSD archives or static PSD text files per IFO.
+
+    Parameters
+    ----------
+    psd_map : dict
+        Mapping ``ifo -> list of str`` of PSD file paths.
+    sample_rate : float
+        Target strain sample rate (Hz) used when reading ASCII PSD files.
+
+    Returns
+    -------
+    dict
+        Mapping ``ifo -> tuple`` describing opened PSD sources.
+    """
+    sources = {}
+    for ifo, paths in psd_map.items():
+        path = paths[0]
+        if path.endswith((".hdf", ".h5")):
+            fp = h5py.File(path, "r")
+            st_arr = fp[f"{ifo}/start_time"][:].astype(np.int64)
+            dyn = float(fp.attrs.get("dynamic_range_factor", 5.902958103587057e20))
+            sources[ifo] = ("hdf", fp, st_arr, dyn * dyn)
+        else:
+            psd_fs = from_txt(path, int(64 * sample_rate // 2 + 1), 1.0 / 64.0, 10.0, is_asd_file=False)
+            sources[ifo] = ("static", psd_fs)
+    return sources
+
+
+def _apply_gates_and_condition(ts, target_rate, highpass_freq, gate_tuple):
+    """Sanitize non-finite values, highpass, resample, and apply auto-gates.
+
+    Parameters
+    ----------
+    ts : pycbc.types.TimeSeries
+        Raw detector strain time series.
+    target_rate : float
+        Target sample rate (Hz).
+    highpass_freq : float
+        High-pass filter corner frequency (Hz).
+    gate_tuple : tuple or None
+        Sorted ``(times, widths, pads)`` gating arrays, or ``None``.
+
+    Returns
+    -------
+    pycbc.types.TimeSeries
+        Conditioned and gated time series at ``target_rate``.
+    """
+    arr = ts.numpy()
+    bad = ~np.isfinite(arr)
+    if np.any(bad):
+        arr = arr.copy()
+        arr[bad] = 0.0
+        ts = TimeSeries(arr, delta_t=float(ts.delta_t), epoch=ts.start_time)
+
+    target_dt = 1.0 / float(target_rate)
+    if float(ts.delta_t) != target_dt:
+        ts = resample_to_delta_t(highpass(ts, highpass_freq), target_dt, method="ldas")
+    else:
+        ts = highpass(ts, highpass_freq)
+
+    if gate_tuple is not None:
+        gt, gw, gp = gate_tuple
+        lo = int(np.searchsorted(gt, float(ts.start_time) - 2.0, side="left"))
+        hi = int(np.searchsorted(gt, float(ts.end_time) + 2.0, side="right"))
+        if hi > lo:
+            gate_params = [
+                (float(gt[idx_g]), float(gw[idx_g]), float(gp[idx_g]))
+                for idx_g in range(lo, hi)
+            ]
+            try:
+                psd_seg_len = min(16.0, max(2.0, float(ts.duration) / 4.0))
+                psd_gating = gate_data(ts.copy(), gate_params).filter_psd(
+                    psd_seg_len, float(ts.delta_f), highpass_freq
+                )
+                arr_pg = psd_gating.numpy()
+                pos_pg = np.isfinite(arr_pg) & (arr_pg > 0.0)
+                if not np.any(pos_pg):
+                    raise ValueError("Empty positive PSD bins")
+                if not np.all(pos_pg):
+                    arr_pg[~pos_pg] = float(np.min(arr_pg[pos_pg]))
+                inv_psd = FrequencySeries(1.0 / arr_pg, delta_f=float(psd_gating.delta_f))
+                intervals_idx = [
+                    ts.get_gate_indices(t0, w0) for t0, w0, _ in gate_params
+                ]
+                gate_and_paint_multi(
+                    ts, intervals_idx, inv_psd, copy=False, method="auto"
+                )
+            except Exception:
+                ts = gate_data(ts, gate_params)
+    return ts
+
+
+def _fetch_window_strain(
+    ifo,
+    t_start,
+    t_end,
+    store_map,
+    frame_map,
+    lcf_map,
+    chan_map,
+    gate_map,
+    sample_rate,
+    highpass_freq,
+    pad_data,
+    raw_frame_cache,
+    pad_to_window=True,
+):
+    """Fetch and condition ``[t_start, t_end]`` strain slice for one IFO.
+
+    Parameters
+    ----------
+    ifo : str
+        Detector name.
+    t_start : int or float
+        Desired window start GPS time.
+    t_end : int or float
+        Desired window end GPS time.
+    store_map : dict
+        Mapping ``ifo -> list of str`` of reduced strain HDF files.
+    frame_map : dict
+        Mapping ``ifo -> list of str`` of frame files.
+    lcf_map : dict
+        Mapping ``ifo -> list of tuple`` of parsed LAL frame cache entries.
+    chan_map : dict
+        Mapping ``ifo -> list of str`` of detector channel names.
+    gate_map : dict
+        Mapping ``ifo -> tuple`` of gating arrays.
+    sample_rate : float
+        Target sample rate (Hz).
+    highpass_freq : float
+        High-pass filter frequency (Hz).
+    pad_data : int
+        Conditioning padding seconds on either side of the target window.
+    raw_frame_cache : collections.OrderedDict
+        Bounded LRU cache of recently read frame ``TimeSeries``.
+    pad_to_window : bool, optional
+        If ``True``, zero-pad edges when a science segment boundary truncates
+        the requested ``[t_start, t_end]`` window. Default is ``True``.
+
+    Returns
+    -------
+    pycbc.types.TimeSeries
+        Conditioned strain time series covering ``[t_start, t_end]`` (or the
+        maximal unpadded available sub-segment when ``pad_to_window=False``).
+    """
+    if ifo not in chan_map or not chan_map[ifo]:
+        raise ValueError(f"Missing --channel-name for detector {ifo}")
+    channel = chan_map[ifo][0]
+    req_s = int(t_start)
+    req_e = int(t_end)
+    read_s = req_s - int(pad_data)
+    read_e = req_e + int(pad_data)
+
+    if ifo in store_map:
+        store_path = store_map[ifo][0]
+        with h5py.File(store_path, "r") as sf:
+            segs_s = sf[f"{channel}/segments/start"][:].astype(np.int64)
+            segs_e = sf[f"{channel}/segments/end"][:].astype(np.int64)
+        overlap = np.minimum(segs_e, req_e) - np.maximum(segs_s, req_s)
+        if len(overlap) == 0 or int(np.max(overlap)) <= 0:
+            raise ValueError(
+                f"No strain segment covering [{req_s}, {req_e}] in {store_path}"
+            )
+        seg_idx = int(np.argmax(overlap))
+        avail_s = max(int(segs_s[seg_idx]), read_s)
+        avail_e = min(int(segs_e[seg_idx]), read_e)
+        ts_raw = read_store(store_path, channel, avail_s, avail_e)
+    elif ifo in lcf_map:
+        frames = lcf_map[ifo]
+        frame_starts = np.array([entry[0] for entry in frames], dtype=np.int64)
+        mid = 0.5 * (req_s + req_e)
+        fidx = int(np.clip(np.searchsorted(frame_starts, mid, side="right") - 1, 0, len(frames) - 1))
+        cache_key = (ifo, fidx)
+        if cache_key in raw_frame_cache:
+            raw_frame_cache.move_to_end(cache_key)
+            ts_full = raw_frame_cache[cache_key]
+        else:
+            f_start, f_end, f_path = frames[fidx]
+            files = []
+            if read_s < f_start and fidx > 0 and frames[fidx - 1][1] == f_start:
+                files.append(frames[fidx - 1][2])
+                avail_s = frames[fidx - 1][0]
+            else:
+                avail_s = f_start
+            files.append(f_path)
+            if read_e > f_end and fidx + 1 < len(frames) and frames[fidx + 1][0] == f_end:
+                files.append(frames[fidx + 1][2])
+                avail_e = frames[fidx + 1][1]
+            else:
+                avail_e = f_end
+            ts_full = read_frame(files, channel, start_time=avail_s, end_time=avail_e)
+            raw_frame_cache[cache_key] = ts_full
+            if len(raw_frame_cache) > 6:
+                raw_frame_cache.popitem(last=False)
+
+        sub_s = max(int(np.ceil(float(ts_full.start_time))), read_s)
+        sub_e = min(int(np.floor(float(ts_full.end_time))), read_e)
+        ts_raw = ts_full.time_slice(sub_s, sub_e)
+    elif ifo in frame_map:
+        files = frame_map[ifo]
+        ts_raw = read_frame(
+            files if len(files) > 1 else files[0],
+            channel,
+            start_time=read_s,
+            end_time=read_e,
+        )
+    else:
+        raise ValueError(f"No --hdf-store, --frame-cache, or --frame-files provided for {ifo}")
+
+    ts_cond = _apply_gates_and_condition(
+        ts_raw, sample_rate, highpass_freq, gate_map.get(ifo)
+    )
+    slice_s = max(req_s, int(np.ceil(float(ts_cond.start_time))))
+    slice_e = min(req_e, int(np.floor(float(ts_cond.end_time))))
+    if slice_e <= slice_s:
+        raise ValueError(
+            f"Conditioned strain [{float(ts_cond.start_time)}, {float(ts_cond.end_time)}] "
+            f"does not overlap [{req_s}, {req_e}] for {ifo}"
+        )
+    ts_sliced = ts_cond.time_slice(slice_s, slice_e)
+    if not pad_to_window or (slice_s == req_s and slice_e == req_e):
+        return ts_sliced
+
+    # Zero-pad clipped ends near science segment boundaries to exact target window
+    n_target = int(round((req_e - req_s) * float(sample_rate)))
+    out_arr = np.zeros(n_target, dtype=np.float64)
+    offset = int(round((float(ts_sliced.start_time) - float(req_s)) * float(sample_rate)))
+    n_copy = min(len(ts_sliced), n_target - offset)
+    if n_copy > 0:
+        out_arr[offset : offset + n_copy] = ts_sliced.numpy()[:n_copy]
+    return TimeSeries(out_arr, delta_t=1.0 / float(sample_rate), epoch=float(req_s))
+
+
+def _fetch_psd(
+    ifo,
+    t_trig,
+    win_len,
+    psd_sources,
+    store_map,
+    frame_map,
+    lcf_map,
+    chan_map,
+    gate_map,
+    sample_rate,
+    highpass_freq,
+    psd_window,
+    raw_frame_cache,
+    psd_cache,
+):
+    """Fetch precomputed PSD for ``t_trig`` or estimate Welch PSD around it.
+
+    Parameters
+    ----------
+    ifo : str
+        Detector name.
+    t_trig : float
+        Trigger GPS time.
+    win_len : int
+        Analysis window duration (s).
+    psd_sources : dict
+        Opened PSD archives/static spectra keyed by IFO.
+    store_map : dict
+        Reduced strain HDF paths keyed by IFO.
+    frame_map : dict
+        Frame file lists keyed by IFO.
+    lcf_map : dict
+        Parsed LAL cache entries keyed by IFO.
+    chan_map : dict
+        Channel names keyed by IFO.
+    gate_map : dict
+        Gating arrays keyed by IFO.
+    sample_rate : float
+        Target sample rate (Hz).
+    highpass_freq : float
+        High-pass filter frequency (Hz).
+    psd_window : float
+        Duration (s) used for fallback Welch PSD estimation.
+    raw_frame_cache : collections.OrderedDict
+        Bounded LRU cache of recently read frame ``TimeSeries``.
+    psd_cache : collections.OrderedDict
+        Bounded LRU cache of HDF PSD ``FrequencySeries``.
+
+    Returns
+    -------
+    pycbc.types.FrequencySeries
+        Detector noise PSD.
+    """
+    if ifo in psd_sources:
+        src = psd_sources[ifo]
+        if src[0] == "static":
+            return src[1]
+        _, fp, st_arr, dyn_sq = src
+        pidx = int(np.argmin(np.abs(st_arr + 256.0 - float(t_trig))))
+        key = (ifo, pidx)
+        if key in psd_cache:
+            psd_cache.move_to_end(key)
+            return psd_cache[key]
+        ds = fp[f"{ifo}/psds/{pidx}"]
+        psd_raw = ds[:].astype(np.float64) / dyn_sq
+        psd_fs = FrequencySeries(psd_raw, delta_f=float(ds.attrs["delta_f"]))
+        psd_cache[key] = psd_fs
+        if len(psd_cache) > 64:
+            psd_cache.popitem(last=False)
+        return psd_fs
+
+    # Fallback Welch PSD around candidate window without zero-padding dilution
+    half_psd = int(round(0.5 * psd_window))
+    t_p0 = int(np.round(t_trig)) - half_psd
+    t_p1 = t_p0 + int(round(psd_window))
+    ts_psd = _fetch_window_strain(
+        ifo,
+        t_p0,
+        t_p1,
+        store_map,
+        frame_map,
+        lcf_map,
+        chan_map,
+        gate_map,
+        sample_rate,
+        highpass_freq,
+        8,
+        raw_frame_cache,
+        pad_to_window=False,
+    )
+    seg_len = min(int(win_len * sample_rate), max(int(2 * sample_rate), len(ts_psd) // 4))
+    return welch(ts_psd, seg_len=seg_len, seg_stride=max(1, seg_len // 2))
+
+
+def main():
+    """Run Stage-5 coherent + HM followup CLI entry point."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    pycbc.add_common_pycbc_options(parser)
+    parser.add_argument(
+        "--input-file",
+        required=True,
+        help="Followup trigger HDF file produced by pycbc_followup_file.",
+    )
+    parser.add_argument(
+        "--output-file",
+        required=True,
+        help="Output HDF file containing updated statistic values and diagnostics.",
+    )
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="First candidate index to evaluate [default=0].",
+    )
+    parser.add_argument(
+        "--end-index",
+        type=int,
+        default=None,
+        help="Exclusive end candidate index [default=None (all)].",
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=1,
+        help="Stride between evaluated candidates [default=1].",
+    )
+    parser.add_argument(
+        "--hdf-store",
+        nargs="+",
+        default=[],
+        help="HDF strain store files (FILE... or IFO:FILE...).",
+    )
+    parser.add_argument(
+        "--frame-cache",
+        nargs="+",
+        default=[],
+        help="LAL cache files per detector (IFO:CACHE...).",
+    )
+    parser.add_argument(
+        "--frame-files",
+        nargs="+",
+        default=[],
+        help="GWF frame files per detector (IFO:FILE...).",
+    )
+    parser.add_argument(
+        "--channel-name",
+        nargs="+",
+        default=[],
+        help="Strain channel names per detector (IFO:CHANNEL...).",
+    )
+    parser.add_argument(
+        "--psd-files",
+        nargs="+",
+        default=[],
+        help="Precomputed PSD HDF or text files per detector (IFO:FILE...).",
+    )
+    parser.add_argument(
+        "--gating-file",
+        nargs="+",
+        default=[],
+        help="Autogating HDF or text files per detector (IFO:FILE...).",
+    )
+    parser.add_argument(
+        "--injection-file",
+        default=None,
+        help="Optional injection XML/HDF file to apply on raw strain slices.",
+    )
+    parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=2048,
+        help="Target conditioned sample rate in Hz [default=2048].",
+    )
+    parser.add_argument(
+        "--strain-high-pass",
+        type=float,
+        default=11.0,
+        help="High-pass filter cutoff frequency in Hz [default=11.0].",
+    )
+    parser.add_argument(
+        "--pad-data",
+        type=int,
+        default=16,
+        help="Conditioning edge padding in seconds [default=16].",
+    )
+    parser.add_argument(
+        "--psd-estimation-window",
+        type=float,
+        default=512.0,
+        help="Welch PSD window length in seconds if --psd-files is omitted [default=512.0].",
+    )
+    parser.add_argument(
+        "--low-frequency-cutoff",
+        nargs="+",
+        default=["15.0"],
+        help="Low-frequency matched-filter cutoff in Hz (FLOAT or IFO:FLOAT) [default=15.0].",
+    )
+    parser.add_argument(
+        "--high-frequency-cutoff",
+        nargs="+",
+        default=["950.0"],
+        help="High-frequency matched-filter cutoff in Hz (FLOAT or IFO:FLOAT) [default=950.0].",
+    )
+    parser.add_argument(
+        "--td-whitened-prefilter",
+        choices=["hyperbolic", "none"],
+        default="hyperbolic",
+        help="Time-domain whitened prefilter matching Stage-4 [default=hyperbolic].",
+    )
+    CoherentHMFollowup.insert_option_group(parser)
+
+    args = parser.parse_args()
+    pycbc.init_logging(args.verbose)
+
+    f = HFile(args.input_file, "r")
+    n_total = len(f["stat"])
+    start = int(args.start_index)
+    end = n_total if args.end_index is None else min(n_total, int(args.end_index))
+    stride = int(args.stride)
+    indices = np.arange(start, end, stride, dtype=np.int64)
+
+    if "ifos" in f.attrs:
+        raw_ifos = f.attrs["ifos"]
+        if isinstance(raw_ifos, bytes):
+            raw_ifos = raw_ifos.decode()
+        ifos = raw_ifos.split(" ")
+    else:
+        ifos = list(f["offsets"].dtype.names)
+
+    slide_step = (
+        float(f.attrs["timeslide_interval"])
+        if "timeslide_interval" in f.attrs
+        else None
+    )
+    ref_ifo = (
+        f.attrs["fixed"].decode()
+        if isinstance(f.attrs.get("fixed"), bytes)
+        else f.attrs.get("fixed", ifos[-1])
+    )
+
+    stats_in = f["stat"][:][indices].astype(np.float64)
+    scorer = CoherentHMFollowup.from_cli(args, ifos)
+
+    ofile = HFile(args.output_file, "w")
+    ofile.attrs["start_index"] = start
+    ofile.attrs["end_index"] = end
+    ofile.attrs["stride"] = stride
+
+    if scorer is None or len(indices) == 0:
+        logger.info("Stage 5 disabled or empty slice; passing %d candidates through", len(indices))
+        ofile["stat"] = stats_in
+        logger.info("Done")
+        return
+
+    store_map = _parse_ifo_mapping(args.hdf_store, ifos)
+    lcf_raw = _parse_ifo_mapping(args.frame_cache, ifos)
+    lcf_map = {ifo: _parse_lcf(paths[0]) for ifo, paths in lcf_raw.items()}
+    frame_map = _parse_ifo_mapping(args.frame_files, ifos)
+    chan_map = _parse_ifo_mapping(args.channel_name, ifos)
+    gate_raw = _parse_ifo_mapping(args.gating_file, ifos)
+    gate_map = _load_gates(gate_raw)
+    psd_raw = _parse_ifo_mapping(args.psd_files, ifos)
+    psd_sources = _load_psd_sources(psd_raw, args.sample_rate)
+    flow_map = _parse_ifo_floats(args.low_frequency_cutoff, ifos, 15.0)
+    fhigh_map = _parse_ifo_floats(args.high_frequency_cutoff, ifos, 950.0)
+
+    inj_set = InjectionSet(args.injection_file) if args.injection_file else None
+    raw_frame_cache = OrderedDict()
+    psd_cache = OrderedDict()
+    basis_cache = OrderedDict()
+
+    has_times = "times" in f
+    has_duration = "template_duration" in f["waveparams"].dtype.names
+    wparams = f["waveparams"][:]
+    times_arr = f["times"][:] if has_times else None
+    mean_time_arr = f["time"][:]
+    offsets_arr = f["offsets"][:]
+
+    n_out = len(indices)
+    out_stat = stats_in.copy()
+    out_cols = {
+        key: np.zeros(n_out, dtype=np.float64)
+        for key in (
+            "delta_ln_B_hm",
+            "delta_ln_B_coh22",
+            "delta_ln_B_total",
+            "rho_coh_22",
+            "rho_incoh_22",
+            "rho_null_22",
+            "rho_coh_phys_22",
+            "rho_null_phys_22",
+            "rho_coh_hm",
+            "maxl_ra",
+            "maxl_dec",
+            "maxl_cos_iota",
+        )
+    }
+    evaluated = np.zeros(n_out, dtype=bool)
+
+    for out_i, idx in enumerate(indices):
+        s4 = float(stats_in[out_i])
+        if scorer.tail_entry_floor is not None and s4 < scorer.tail_entry_floor:
+            continue
+
+        wp = wparams[idx]
+        m1 = float(wp["mass1"])
+        m2 = float(wp["mass2"])
+        s1 = float(wp["spin1z"]) if "spin1z" in wp.dtype.names else 0.0
+        s2 = float(wp["spin2z"]) if "spin2z" in wp.dtype.names else 0.0
+        dur = float(wp["template_duration"]) if has_duration else (25.0 if min(m1, m2) < 15.0 else 10.0)
+        win_len, post_sec = (32, 8) if dur < 22.0 else (64, 16)
+
+        trig_times = {}
+        for ifo in ifos:
+            if has_times:
+                trig_times[ifo] = float(times_arr[ifo][idx])
+            else:
+                trig_times[ifo] = float(mean_time_arr[idx]) + float(offsets_arr[ifo][idx])
+
+        strain_fd = {}
+        psd_fd = {}
+        for ifo in ifos:
+            t_ifo = trig_times[ifo]
+            t_end = int(np.round(t_ifo)) + post_sec
+            t_start = t_end - win_len
+            ts = _fetch_window_strain(
+                ifo,
+                t_start,
+                t_end,
+                store_map,
+                frame_map,
+                lcf_map,
+                chan_map,
+                gate_map,
+                args.sample_rate,
+                args.strain_high_pass,
+                args.pad_data,
+                raw_frame_cache,
+            )
+            if inj_set is not None:
+                ts = TimeSeries(
+                    ts.numpy().copy(), delta_t=float(ts.delta_t), epoch=ts.start_time
+                )
+                inj_set.apply(ts, ifo, f_lower=flow_map[ifo])
+            psd_raw_fs = _fetch_psd(
+                ifo,
+                t_ifo,
+                win_len,
+                psd_sources,
+                store_map,
+                frame_map,
+                lcf_map,
+                chan_map,
+                gate_map,
+                args.sample_rate,
+                args.strain_high_pass,
+                args.psd_estimation_window,
+                raw_frame_cache,
+                psd_cache,
+            )
+            strain_fd[ifo], psd_fd[ifo] = scorer.condition_strain_and_psd(
+                ts,
+                psd_raw_fs,
+                flow_map[ifo],
+                fhigh_map[ifo],
+                td_prefilter=args.td_whitened_prefilter,
+            )
+
+        bkey = (round(m1, 6), round(m2, 6), round(s1, 6), round(s2, 6), win_len)
+        if bkey in basis_cache:
+            basis_cache.move_to_end(bkey)
+            basis = basis_cache[bkey]
+        else:
+            f_lo_min = min(flow_map.values())
+            f_hi_max = max(fhigh_map.values())
+            basis = scorer.generate_basis_modes(
+                m1, m2, s1, s2, 1.0 / float(win_len), f_lo_min, f_hi_max
+            )
+            basis_cache[bkey] = basis
+            if len(basis_cache) > 512:
+                basis_cache.popitem(last=False)
+
+        res = scorer.evaluate_candidate(
+            basis,
+            strain_fd,
+            psd_fd,
+            trig_times,
+            flow_map,
+            fhigh_map,
+            slide_step=slide_step,
+            stage4_stat=s4,
+            ref_ifo=ref_ifo,
+        )
+        if res["evaluated"]:
+            evaluated[out_i] = True
+            out_stat[out_i] = res["stat5"]
+            for key in out_cols:
+                out_cols[key][out_i] = res[key]
+
+    ofile["stat"] = out_stat
+    ofile["evaluated"] = evaluated
+    for key, arr in out_cols.items():
+        ofile[key] = arr
+
+    logger.info("Done (%d/%d evaluated)", int(np.sum(evaluated)), n_out)
+
+
+if __name__ == "__main__":
+    main()

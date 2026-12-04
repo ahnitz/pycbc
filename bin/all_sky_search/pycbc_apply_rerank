@@ -46,63 +46,116 @@ num = len(f["offsets"])  # Number of followups done
 
 # Mapping between the followups done and the original candidate list
 # May be shorter due to duplicates in the original set (which combines
-# background / background_exc, etc
+# background / background_exc, etc.)
 inv = f["inverse"][:]
-stats = numpy.zeros(num)
-sections = f.attrs["sections"]
+stats = numpy.zeros(num, dtype=numpy.float64)
+sections = [
+    s.decode() if isinstance(s, bytes) else str(s) for s in f.attrs["sections"]
+]
 
-values = []
-starts = []
-for fname in args.stat_files:
-    f = HFile(fname, "r")
-    s = f.attrs["start_index"]
-    v = f["stat"][:]
-    stride = f.attrs["stride"]
-    stats[s::stride] = v
-stats = stats[inv]
+if num > 0:
+    for fname in args.stat_files:
+        sf = HFile(fname, "r")
+        s = int(sf.attrs["start_index"])
+        end = int(sf.attrs["end_index"]) if "end_index" in sf.attrs else num
+        stride = int(sf.attrs["stride"])
+        stats[s:end:stride] = sf["stat"][:]
+    stats = stats[inv]
+else:
+    stats = numpy.zeros(len(inv), dtype=numpy.float64)
 
-# copy statmap file to output since we'll
-# only make a few modifications
+# Copy statmap file to output since we'll only make a few modifications
 copyfile(args.statmap_file, args.output_file)
-o = HFile(args.output_file)
+o = HFile(args.output_file, "r+")
 
-ifo_combo = o.attrs["ifos"].replace(" ", "")
+ifo_combo = o.attrs["ifos"]
+if isinstance(ifo_combo, bytes):
+    ifo_combo = ifo_combo.decode()
+ifo_combo = ifo_combo.replace(" ", "")
 
 significance_dict = significance.digest_significance_options([ifo_combo], args)
 
-# Update the statistic values
+# Update the statistic values (respecting per-section keep_mask when --min-stat used)
+has_keep_mask = "keep_mask" in f
 for sec in sections:
-    # New stats for this section
-    nsize = len(o[sec]["stat"])
-    o[sec]["stat"][...] = stats[:nsize]
-    # use for next section
-    stats = stats[nsize:]
+    if sec not in o:
+        continue
+    if has_keep_mask and sec in f["keep_mask"]:
+        mask = f["keep_mask"][sec][:].astype(bool)
+        n_kept = int(numpy.sum(mask))
+        sec_stats = stats[:n_kept]
+        stats = stats[n_kept:]
+        if n_kept > 0:
+            cur = o[sec]["stat"][:]
+            cur[mask] = sec_stats
+            o[sec]["stat"][...] = cur
+    else:
+        nsize = len(o[sec]["stat"])
+        o[sec]["stat"][...] = stats[:nsize]
+        stats = stats[nsize:]
 
-background_time = o.attrs["background_time"]
-coinc_time = o.attrs["foreground_time"]
-coinc_time_exc = o.attrs["foreground_time_exc"]
-background_time_exc = o.attrs["background_time_exc"]
+background_time = float(o.attrs["background_time"])
+coinc_time = float(o.attrs["foreground_time"])
+coinc_time_exc = float(o.attrs.get("foreground_time_exc", coinc_time))
+background_time_exc = float(o.attrs.get("background_time_exc", background_time))
+
+
+def _far_to_ifar_fap(far_arr, obs_time=None):
+    """Convert FAR (Hz) to IFAR (years) and optional FAP, avoiding zero division.
+
+    Parameters
+    ----------
+    far_arr : numpy.ndarray
+        False-alarm rate values in Hz.
+    obs_time : float, optional
+        Observation time in seconds used to compute false-alarm probability.
+        Default is ``None`` (returns only IFAR).
+
+    Returns
+    -------
+    numpy.ndarray or tuple of numpy.ndarray
+        ``ifar_yr`` if ``obs_time`` is ``None``, else ``(ifar_yr, fap)``.
+    """
+    far_arr = numpy.asarray(far_arr, dtype=numpy.float64)
+    ifar_sec = numpy.full_like(far_arr, numpy.inf, dtype=numpy.float64)
+    numpy.divide(1.0, far_arr, out=ifar_sec, where=far_arr > 0.0)
+    ifar_yr = sec_to_year(ifar_sec)
+    if obs_time is None:
+        return ifar_yr
+    fap = 1.0 - numpy.exp(-float(obs_time) * far_arr)
+    return ifar_yr, fap
+
 
 # Injection run
 if args.ranking_file:
-    f = HFile(args.ranking_file, "r")
+    rf = HFile(args.ranking_file, "r")
     fstat = o["foreground/stat"][:]
-    backstat = f["background_exc/stat"][:]
-    dec = f["background_exc/decimation_factor"][:]
+    backstat = rf["background_exc/stat"][:]
+    dec = rf["background_exc/decimation_factor"][:]
+    rank_bg_time = float(rf.attrs.get("background_time_exc", background_time_exc))
 
-    bnum, fnum = significance.get_n_louder(
-        backstat, fstat, dec, **significance_dict[ifo_combo]
-    )
+    if len(fstat) > 0:
+        _, fg_far, _ = significance.get_far(
+            backstat, fstat, dec, rank_bg_time, **significance_dict[ifo_combo]
+        )
+        fg_far = significance.apply_far_limit(
+            fg_far, significance_dict, combo=ifo_combo
+        )
+        ifar_yr, fap = _far_to_ifar_fap(fg_far, coinc_time_exc)
+    else:
+        ifar_yr = numpy.array([], dtype=numpy.float64)
+        fap = numpy.array([], dtype=numpy.float64)
 
-    ifar = background_time / (fnum + 1)
-    fap = 1 - numpy.exp(-coinc_time / ifar)
-    o["foreground/ifar"][...] = sec_to_year(ifar)
-    o["foreground/fap"][...] = fap
+    if "foreground/ifar" in o:
+        o["foreground/ifar"][...] = ifar_yr
+    if "foreground/fap" in o:
+        o["foreground/fap"][...] = fap
+    if "foreground/ifar_exc" in o:
+        o["foreground/ifar_exc"][...] = ifar_yr
+    if "foreground/fap_exc" in o:
+        o["foreground/fap_exc"][...] = fap
 
-    o["foreground/ifar_exc"][...] = o["foreground/ifar"][:]
-    o["foreground/fap_exc"][...] = o["foreground/fap"][:]
-
-# full data run
+# Full data run
 else:
     fstat = o["foreground/stat"][:]
     backstat = o["background/stat"][:]
@@ -110,23 +163,36 @@ else:
     dec_exc = o["background_exc/decimation_factor"][:]
     backstat_exc = o["background_exc/stat"][:]
 
-    bnum, fnum = significance.get_n_louder(
-        backstat, fstat, dec, **significance_dict[ifo_combo]
+    bg_far, fg_far, _ = significance.get_far(
+        backstat, fstat, dec, background_time, **significance_dict[ifo_combo]
+    )
+    bg_far = significance.apply_far_limit(bg_far, significance_dict, combo=ifo_combo)
+    fg_far = significance.apply_far_limit(fg_far, significance_dict, combo=ifo_combo)
+
+    bg_far_exc, fg_far_exc, _ = significance.get_far(
+        backstat_exc,
+        fstat,
+        dec_exc,
+        background_time_exc,
+        **significance_dict[ifo_combo],
+    )
+    bg_far_exc = significance.apply_far_limit(
+        bg_far_exc, significance_dict, combo=ifo_combo
+    )
+    fg_far_exc = significance.apply_far_limit(
+        fg_far_exc, significance_dict, combo=ifo_combo
     )
 
-    bnum_exc, fnum_exc = significance.get_n_louder(
-        backstat_exc, fstat, dec_exc, **significance_dict[ifo_combo]
-    )
+    o["background/ifar"][...] = _far_to_ifar_fap(bg_far)
+    o["background_exc/ifar"][...] = _far_to_ifar_fap(bg_far_exc)
 
-    o["background/ifar"][...] = sec_to_year(background_time / (bnum + 1))
-    o["background_exc/ifar"][...] = sec_to_year(background_time_exc / (bnum_exc + 1))
+    if len(fstat) > 0:
+        ifar_yr, fap = _far_to_ifar_fap(fg_far, coinc_time)
+        o["foreground/ifar"][...] = ifar_yr
+        o["foreground/fap"][...] = fap
 
-    ifar = background_time / (fnum + 1)
-    fap = 1 - numpy.exp(-coinc_time / ifar)
-    o["foreground/ifar"][...] = sec_to_year(ifar)
-    o["foreground/fap"][...] = fap
-
-    ifar_exc = background_time_exc / (fnum_exc + 1)
-    fap_exc = 1 - numpy.exp(-coinc_time_exc / ifar_exc)
-    o["foreground/ifar_exc"][...] = sec_to_year(ifar_exc)
-    o["foreground/fap_exc"][...] = fap_exc
+        ifar_exc_yr, fap_exc = _far_to_ifar_fap(fg_far_exc, coinc_time_exc)
+        if "foreground/ifar_exc" in o:
+            o["foreground/ifar_exc"][...] = ifar_exc_yr
+        if "foreground/fap_exc" in o:
+            o["foreground/fap_exc"][...] = fap_exc
