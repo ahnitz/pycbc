@@ -971,6 +971,34 @@ class CoherentHMFollowupTest(unittest.TestCase):
         self.assertAlmostEqual(res_nan["stat5"], 11.25, places=6)
         self.assertEqual(res_nan["delta_stat"], 0.0)
 
+    def test_strong_hm_gap_relaxation_and_glitch_suppression(self):
+        """Verify gap_cut relaxes for genuine strong-HM signals while blocking incoherent glitches."""
+        tc = 1398500300.0
+        sc = CoherentHMFollowup(ifos=["H1", "L1"], sky_points=768)
+        basis = sc.generate_basis_modes(60.0, 12.0, 0.4, 0.0, 0.125, 15.0, 950.0)
+        sf, pf, tf = _simulate_network_fd(
+            ["H1", "L1"], 60.0, 12.0, 0.4, 0.0, 0.9, 0.3, 0.6, 1.25, 0.5, 450.0, tc
+        )
+        probe = sc.evaluate_candidate(basis, sf, pf, tf, 15.0, 950.0, stage4_stat=None)
+        self.assertGreaterEqual(probe["delta_ln_B_hm"], 3.5)
+        self.assertGreaterEqual(probe["rho_coh_hm"] - probe["rho_incoh_22"], 1.5)
+
+        # Simulate (2,2)-template chisq depression pushing gap = 1.5 > gap_cut (0.5)
+        s4_depressed = probe["rho_incoh_22"] - 1.5
+        res_hm = sc.evaluate_candidate(basis, sf, pf, tf, 15.0, 950.0, stage4_stat=s4_depressed)
+        self.assertGreater(res_hm["delta_stat"], 0.0)
+
+        # Incoherent single-detector glitch (zero L1) stays blocked even at identical gap = 1.5
+        sf_glitch = dict(sf)
+        sf_glitch["L1"] = FrequencySeries(
+            np.zeros_like(sf["L1"].numpy()), delta_f=sf["L1"].delta_f, epoch=sf["L1"].epoch
+        )
+        probe_g = sc.evaluate_candidate(basis, sf_glitch, pf, tf, 15.0, 950.0, stage4_stat=None)
+        res_g = sc.evaluate_candidate(
+            basis, sf_glitch, pf, tf, 15.0, 950.0, stage4_stat=probe_g["rho_incoh_22"] - 1.5
+        )
+        self.assertLessEqual(res_g["delta_stat"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

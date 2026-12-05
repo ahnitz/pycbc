@@ -949,12 +949,16 @@ class CoherentHMFollowup:
         # Tail-preserving Stage-5 ranking increment
         delta_coh22 = res_22["ln_B"] - ln_b_incoh_22
         delta_hm = res_hm["ln_B"] - res_22["ln_B"]
-        w_clean = (
-            float(np.clip(self.gap_cut - (rho_incoh_22 - float(stage4_stat)), 0.0, 1.0))
-            if (stage4_stat is not None and self.gap_cut is not None)
-            else 1.0
-        )
         drho = rho_coh_phys_22 - rho_incoh_22
+        drho_hm = float(res_hm["max_rho_mf"]) - rho_incoh_22
+        if stage4_stat is not None and self.gap_cut is not None:
+            gap_eff = float(self.gap_cut)
+            # Relax (2,2)-template chisq gap cutoff only when HM evidence and coherent HM/22 consistency are strong
+            if delta_hm >= 3.5 and drho_hm >= 1.5 and drho >= -0.05:
+                gap_eff = min(5.0, gap_eff + 0.8 * (delta_hm - 3.5))
+            w_clean = float(np.clip(gap_eff - (rho_incoh_22 - float(stage4_stat)), 0.0, 1.0))
+        else:
+            w_clean = 1.0
         null3 = (
             max(0.0, rho_null_22 / float(np.sqrt(1.0 + (0.05 * rho_incoh_22) ** 2)) - self.null3_threshold) ** 2
             if len(self.ifos) >= 3
