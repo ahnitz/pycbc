@@ -753,7 +753,7 @@ class CoherentHMFollowup:
 
         log_post = (
             log_d
-            + self.log_w_sky[:, None, None, None, None]
+            + float(self.log_w_sky[0])
             + self.log_w_dt[None, :, None, None, None]
             + self.log_w_iota[None, None, :, None, None]
             + self.log_w_psi[None, None, None, :, None]
@@ -849,7 +849,7 @@ class CoherentHMFollowup:
             )
         rho_incoh_22 = float(np.sqrt(max(0.0, rho_incoh_sq)))
 
-        # Evaluate antenna responses and complex mode inner products over sky x dt grid
+        # Screen coarse sky grid down to top K=64 pixels by unconstrained 2-pol coherent SNR
         delays = {
             ifo: det.time_delay_from_earth_center(self.sky_ra, self.sky_dec, ref_time)
             for ifo, det in self.detectors.items()
@@ -862,24 +862,47 @@ class CoherentHMFollowup:
         fc_mat = np.stack([antenna_resp[ifo][1] for ifo in self.ifos], axis=0)
         tc_sky = np.mean([float(trig_times[ifo]) - slide_shifts[ifo] - delays[ifo] for ifo in self.ifos], axis=0)
 
-        z_grid = np.zeros((len(self.ifos), self.sky_points, len(self.dt_grid), len(self.modes)), dtype=np.complex128)
+        z22_mid = np.stack(
+            [
+                _quadratic_interp_complex(
+                    z_series[ifo][i22], z_start[ifo], z_dt[ifo], tc_sky + delays[ifo] + slide_shifts[ifo]
+                )
+                for ifo in self.ifos
+            ],
+            axis=0,
+        )
+        g22_vec = np.array([max(1e-12, float(np.real(gram_matrices[ifo][i22, i22]))) for ifo in self.ifos])
+        sqrt_g = np.sqrt(g22_vec)[:, None]
+        wp, wc = fp_mat * sqrt_g, fc_mat * sqrt_g
+        wp2, wc2, wpc = np.sum(wp * wp, axis=0), np.sum(wc * wc, axis=0), np.sum(wp * wc, axis=0)
+        zp = np.sum(wp * (z22_mid / sqrt_g), axis=0)
+        zc = np.sum(wc * (z22_mid / sqrt_g), axis=0)
+        det_w = np.maximum(wp2 * wc2 - wpc * wpc, 1e-12)
+        rho22_sky = np.real(
+            (wc2 * zp * np.conj(zp) + wp2 * zc * np.conj(zc) - wpc * (zp * np.conj(zc) + zc * np.conj(zp))) / det_w
+        )
+        n_keep = min(64, self.sky_points)
+        top_sky = np.argpartition(rho22_sky, -n_keep)[-n_keep:]
+
+        fp_top, fc_top = fp_mat[:, top_sky], fc_mat[:, top_sky]
+        z_grid = np.zeros((len(self.ifos), n_keep, len(self.dt_grid), len(self.modes)), dtype=np.complex128)
         for d_idx, ifo in enumerate(self.ifos):
-            tq = tc_sky[:, None] + delays[ifo][:, None] + self.dt_grid[None, :] + slide_shifts[ifo]
+            tq = tc_sky[top_sky, None] + delays[ifo][top_sky, None] + self.dt_grid[None, :] + slide_shifts[ifo]
             for m_idx in range(len(self.modes)):
                 z_grid[d_idx, :, :, m_idx] = _quadratic_interp_complex(
                     z_series[ifo][m_idx], z_start[ifo], z_dt[ifo], tq
                 )
 
-        res_hm = self._eval_grid_subset(z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=None)
-        res_22 = self._eval_grid_subset(z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=(i22,))
+        res_hm = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=None)
+        res_22 = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=(i22,))
 
         # Compute 2-polarization coherent & null SNR via pycbc.events.coherent
         s_best, k_best = res_22["best_sky"], res_22["best_dt"]
         rho_coh_phys_22 = float(res_22["max_rho_mf"])
         sigma_dict = {ifo: float(np.sqrt(max(1e-12, np.real(gram_matrices[ifo][i22, i22])))) for ifo in self.ifos}
         proj_mat = get_projection_matrix(
-            {ifo: float(fp_mat[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
-            {ifo: float(fc_mat[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
+            {ifo: float(fp_top[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
+            {ifo: float(fc_top[d_i, s_best]) for d_i, ifo in enumerate(self.ifos)},
             sigma_dict,
         )
         if np.all(np.isfinite(proj_mat)):
@@ -930,8 +953,8 @@ class CoherentHMFollowup:
             "rho_coh_phys_22": rho_coh_phys_22,
             "rho_null_phys_22": rho_null_phys_22,
             "rho_coh_hm": res_hm["max_rho_mf"],
-            "maxl_ra": float(self.sky_ra[res_hm["best_sky"]]),
-            "maxl_dec": float(self.sky_dec[res_hm["best_sky"]]),
+            "maxl_ra": float(self.sky_ra[top_sky[res_hm["best_sky"]]]),
+            "maxl_dec": float(self.sky_dec[top_sky[res_hm["best_sky"]]]),
             "maxl_cos_iota": float(self.cos_iota[res_hm["best_iota"]]),
         }
         if stage4_stat is not None:
