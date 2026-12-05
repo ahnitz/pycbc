@@ -79,6 +79,15 @@ parser.add_argument(
     " event. Mainly for debugging",
 )
 parser.add_argument(
+    "--exclusive-combos",
+    nargs="+",
+    default=None,
+    help="Optional list of detector combinations (e.g. H1 L1) whose FAR "
+    "contributions are applied exclusively to events detected in that same "
+    "combination, preventing cross-channel FAR leakage across overlapping "
+    "live times. Optional; default is None (combine all active combinations).",
+)
+parser.add_argument(
     "--max-hierarchical-removal",
     type=int,
     default=0,
@@ -449,6 +458,7 @@ fg_fars_out = significance.combine_fars(
     combos=all_ifo_combos,
     background_far_by_combo=far_exc,
     background_time_only_by_combo=bg_time_exc,
+    exclusive_combos=args.exclusive_combos,
 )
 fg_fars_exc_out = significance.combine_fars(
     far_exc,
@@ -457,6 +467,7 @@ fg_fars_exc_out = significance.combine_fars(
     bg_time_exc,
     significance_dict,
     combos=all_ifo_combos,
+    exclusive_combos=args.exclusive_combos,
 )
 
 # Apply any limits as appropriate
@@ -787,6 +798,7 @@ while True:
         combos=all_ifo_combos,
         background_far_by_combo=far_exc,
         background_time_only_by_combo=bg_time_exc,
+        exclusive_combos=args.exclusive_combos,
     )
     fg_fars_out = significance.apply_far_limit(
         fg_fars_out,

@@ -316,6 +316,72 @@ class CombineFarsTest(unittest.TestCase):
         expected = np.array([1e-4, 4.0 / 12.0 + 5e-2, 2.0 / 12.0])
         np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
 
+    def test_limit_ifar_cap_does_not_clamp_longer_combo(self):
+        far_cap_1yr = conv.sec_to_year(1.0)
+        far_cap_10kyr = conv.sec_to_year(1.0 / 10000.0)
+        bg_time = {"H1": 100.0, "H1L1": 10000.0}
+        sig_dict = {
+            "H1": {"method": "trigger_fit", "far_limit": far_cap_1yr},
+            "H1L1": {"method": "trigger_fit", "far_limit": far_cap_10kyr},
+        }
+        in_combo_time = {
+            "H1": np.array([1.0, 1.0, 1.0, 1.0]),
+            "H1L1": np.array([1.0, 1.0, 1.0, 0.0]),
+        }
+        # Event 0: loud H1L1 where H1 was capped at far_limit (1 yr) -> drop H1 cap
+        # Event 1: H1L1 with H1 genuinely noisy (> far_limit) -> preserve trials factor
+        # Event 2: H1L1 with H1 uncapped (< far_limit) -> preserve trials factor
+        # Event 3: H1-only capped at far_limit -> keep H1's own limit-ifar cap
+        far_by_combo = {
+            "H1": np.array([far_cap_1yr, 1e-5, 2e-10, far_cap_1yr]),
+            "H1L1": np.array([1e-10, 1e-6, 1e-10, 1e-10]),
+        }
+        coinc_type = np.array([b"H1L1", b"H1L1", b"H1L1", b"H1"])
+        combined = significance.combine_fars(
+            far_by_combo,
+            in_combo_time,
+            coinc_type,
+            bg_time,
+            sig_dict,
+            combos=["H1", "H1L1"],
+        )
+        expected = np.array([1e-10, 1e-5 + 1e-6, 3e-10, far_cap_1yr])
+        np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
+
+    def test_exclusive_combos_isolates_overlapping_live_time(self):
+        bg_time = {"H1": 50.0, "L1": 60.0, "H1L1": 10000.0, "H1L1V1": 10000.0}
+        sig_dict = {
+            "H1": {"method": "trigger_fit", "far_limit": 0.0},
+            "L1": {"method": "trigger_fit", "far_limit": 0.0},
+            "H1L1": {"method": "trigger_fit", "far_limit": 0.0},
+            "H1L1V1": {"method": "trigger_fit", "far_limit": 0.0},
+        }
+        # H1/L1 live time overlaps 2DET/3DET, while H1L1 and H1L1V1 overlap each other
+        in_combo_time = {
+            "H1": np.array([1.0, 1.0, 1.0, 0.0]),
+            "L1": np.array([1.0, 1.0, 0.0, 1.0]),
+            "H1L1": np.array([1.0, 1.0, 0.0, 0.0]),
+            "H1L1V1": np.array([0.0, 1.0, 0.0, 0.0]),
+        }
+        far_by_combo = {
+            "H1": np.array([1e-4, 1e-4, 2e-7, 1e-4]),
+            "L1": np.array([2e-4, 2e-4, 1e-4, 3e-7]),
+            "H1L1": np.array([1e-8, 2e-8, 1e-10, 1e-10]),
+            "H1L1V1": np.array([1e-10, 3e-8, 1e-10, 1e-10]),
+        }
+        coinc_type = np.array([b"H1L1", b"H1L1V1", b"H1", b"L1"])
+        combined = significance.combine_fars(
+            far_by_combo,
+            in_combo_time,
+            coinc_type,
+            bg_time,
+            sig_dict,
+            combos=["H1", "L1", "H1L1", "H1L1V1"],
+            exclusive_combos=["H1", "L1"],
+        )
+        expected = np.array([1e-8, 2e-8 + 3e-8, 2e-7, 3e-7])
+        np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
+
 
 # create and populate unittest's test suite
 suite = unittest.TestSuite()

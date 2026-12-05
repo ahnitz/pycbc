@@ -519,16 +519,21 @@ def combine_fars(
     combos=None,
     background_far_by_combo=None,
     background_time_only_by_combo=None,
+    exclusive_combos=None,
 ):
     """
     Combine per-combination FAR arrays across active detector combinations.
 
-    Sums each active channel's FAR for every event while suppressing the
-    finite-sample ``(0 + 1) / T_bg`` upper-bound floor (and inclusive
-    foreground contamination above the background-only tail) from another
-    ``n_louder`` channel when that channel observed zero louder background
-    events (``fore_n_louder == 0``) and has strictly shorter background time
-    than the event's own combination.
+    Sums each active channel's FAR for every event while suppressing:
+
+    - The finite-sample ``(0 + 1) / T_bg`` upper-bound floor (and inclusive
+      foreground contamination above the background-only tail) from another
+      ``n_louder`` channel when that channel observed zero louder background
+      events (``fore_n_louder == 0``) and has strictly shorter background time
+      than the event's own combination.
+    - Artificial ``far_limit`` (``limit-ifar``) floors on capped channels when
+      evaluating events belonging to another combination that is unlimited or
+      has a strictly higher IFAR ceiling.
 
     Parameters
     ----------
@@ -561,6 +566,11 @@ def combine_fars(
         Optional mapping from detector combination name to exclusive
         background-only live time (seconds) corresponding to
         ``background_far_by_combo``.
+    exclusive_combos : sequence of str, optional
+        Optional detector combinations whose FAR contributions are masked
+        exclusively to events detected in the same combination
+        (``coinc_type == combo``), preventing cross-channel FAR leakage across
+        overlapping live times (e.g., ``1DET`` into ``2DET``). Default is None.
 
     Returns
     -------
@@ -568,12 +578,16 @@ def combine_fars(
         Combined FAR array (Hz) across active combinations for each event.
     """
     combo_list = list(far_by_combo.keys()) if combos is None else list(combos)
+    exclusive_set = set(exclusive_combos) if exclusive_combos is not None else None
     coinc_arr = np.asarray(coinc_type)
     is_bytes = coinc_arr.dtype.kind == "S"
     combined_far = np.zeros(len(coinc_arr), dtype=float)
 
     for combo in combo_list:
         active_mask = np.asarray(in_combo_time[combo], dtype=bool)
+        if exclusive_set is not None and combo in exclusive_set:
+            combo_val = combo.encode("utf-8") if is_bytes else combo
+            active_mask = active_mask & (coinc_arr == combo_val)
         far_vals = np.asarray(far_by_combo[combo], dtype=float)
         contrib = np.where(active_mask, far_vals, 0.0)
 
@@ -605,6 +619,25 @@ def combine_fars(
                         )
                         other_longer |= coinc_arr == other_val
                 contrib = np.where(is_zero_louder & other_longer, 0.0, contrib)
+
+        # Suppress artificial far_limit floors on channels with higher-IFAR peers
+        far_limit = float(significance_dict.get(combo, {}).get("far_limit", 0.0))
+        if far_limit > 0.0 and len(coinc_arr) > 0:
+            is_capped = np.isclose(far_vals, far_limit, rtol=1e-12, atol=0.0)
+            if np.any(is_capped):
+                other_higher_ceiling = np.zeros(len(coinc_arr), dtype=bool)
+                for other_combo in combo_list:
+                    if other_combo == combo:
+                        continue
+                    other_far_limit = float(
+                        significance_dict.get(other_combo, {}).get("far_limit", 0.0)
+                    )
+                    if other_far_limit == 0.0 or other_far_limit < far_limit:
+                        other_val = (
+                            other_combo.encode("utf-8") if is_bytes else other_combo
+                        )
+                        other_higher_ceiling |= coinc_arr == other_val
+                contrib = np.where(is_capped & other_higher_ceiling, 0.0, contrib)
 
         combined_far += contrib
 
