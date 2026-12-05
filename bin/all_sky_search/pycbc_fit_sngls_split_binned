@@ -293,11 +293,22 @@ boundaries = trigf[args.ifo + "/template_boundaries"][:]
 trigf.close()
 
 logger.info("Calculating single stat values from trigger file")
+# Forward sngl_ranking_* keywords from --statistic-keywords consistently with Stat
+stat_kwargs = pystat.parse_statistic_feature_options(
+    args.statistic_features or [],
+    args.statistic_keywords or [],
+)
+ranking_kwargs = {
+    key[13:]: float(value)
+    for key, value in stat_kwargs.items()
+    if key.startswith("sngl_ranking_")
+}
 trigs = SingleDetTriggers(
     args.trigger_file,
     args.ifo,
     filter_rank=args.sngl_ranking,
     filter_threshold=args.plot_lower_stat_limit,
+    ranking_kwargs=ranking_kwargs or None,
 )
 # This is the direct pointer to the HDF file, used later on
 trigf = trigs.trigs_f
@@ -555,7 +566,7 @@ for x in range(args.split_one_nbins):
                 fitted_cum_counts,
                 "--",
                 color=histcolors[i],
-                label=f"$\\alpha = ${alpha:#.3f}" % alpha,
+                label=f"$\\alpha = ${alpha:#.3f}",
             )
             lgd_sub = ax.legend(fontsize="small", framealpha=0.5)
 
