@@ -383,6 +383,7 @@ class CoherentHMFollowupTest(unittest.TestCase):
                     hb["spin1z"] = np.array([0.1, 0.3], dtype=np.float64)
                     hb["spin2z"] = np.array([0.0, -0.1], dtype=np.float64)
                     hb["template_duration"] = np.array([5.0, 4.0], dtype=np.float64)
+                    hb["approximant"] = np.array([b"SEOBNRv5_ROM", b"SEOBNRv5_ROM"])
 
                 # Synthetic 2-det / 3-det statmap with sub-threshold & tail events
                 with h5py.File(statmap_hdf, "w") as hs:

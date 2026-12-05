@@ -167,10 +167,17 @@ if args.min_stat is not None or args.max_stat is not None:
     for sec, keep in keep_masks.items():
         f[f"keep_mask/{sec}"] = keep
 
-wdtype = [(k, numpy.float64) for k in bank]
+bank_keys = [
+    k
+    for k in bank
+    if hasattr(bank[k], "dtype")
+    and bank[k].ndim == 1
+    and numpy.issubdtype(bank[k].dtype, numpy.number)
+]
+wdtype = [(k, numpy.float64) for k in bank_keys]
 wparam = numpy.zeros(len(values), dtype=wdtype)
 if len(values) > 0:
-    for k in bank:
+    for k in bank_keys:
         wparam[k] = bank[k][:][values["template_id"]]
 
 f["waveparams"] = wparam
