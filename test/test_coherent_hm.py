@@ -27,6 +27,8 @@ import numpy as np
 
 from pycbc.detector import Detector
 from pycbc.events.coherent_hm import CoherentHMFollowup
+from pycbc.inject import InjectionSet
+from pycbc.io import FieldArray
 from pycbc.psd import aLIGOZeroDetHighPower
 from pycbc.types import FrequencySeries, TimeSeries
 from pycbc.waveform import get_fd_waveform
@@ -543,6 +545,43 @@ class CoherentHMFollowupTest(unittest.TestCase):
 
                 inj_fup = os.path.join(tmpdir, "inj_followup.hdf")
                 inj_s5 = os.path.join(tmpdir, "inj_s5.hdf")
+                inj_hdf = os.path.join(tmpdir, "inj.hdf")
+                inj_samples = FieldArray(
+                    1,
+                    dtype=[
+                        ("mass1", float),
+                        ("mass2", float),
+                        ("spin1z", float),
+                        ("spin2z", float),
+                        ("distance", float),
+                        ("inclination", float),
+                        ("coa_phase", float),
+                        ("polarization", float),
+                        ("ra", float),
+                        ("dec", float),
+                        ("tc", float),
+                    ],
+                )
+                inj_samples["mass1"] = 35.0
+                inj_samples["mass2"] = 25.0
+                inj_samples["spin1z"] = 0.1
+                inj_samples["spin2z"] = 0.0
+                inj_samples["distance"] = 500.0
+                inj_samples["inclination"] = 0.4
+                inj_samples["coa_phase"] = 0.2
+                inj_samples["polarization"] = 0.5
+                inj_samples["ra"] = 1.2
+                inj_samples["dec"] = 0.3
+                inj_samples["tc"] = tc0 + 5.0
+                InjectionSet.write(
+                    inj_hdf,
+                    inj_samples,
+                    static_args={
+                        "approximant": "IMRPhenomXHM",
+                        "f_lower": 15.0,
+                        "f_ref": 15.0,
+                    },
+                )
                 subprocess.run(
                     [
                         sys.executable,
@@ -574,6 +613,8 @@ class CoherentHMFollowupTest(unittest.TestCase):
                         *chans,
                         "--psd-file",
                         *psd_txts,
+                        "--injection-file",
+                        inj_hdf,
                         "--stage5-tail-entry-floor",
                         "8.0",
                         "--stage5-sky-points",

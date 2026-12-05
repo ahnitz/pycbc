@@ -251,7 +251,7 @@ def main():
 
     flow_map = _parse_ifo_floats(args.low_frequency_cutoff, ifos, 15.0)
     fhigh_map = _parse_ifo_floats(args.high_frequency_cutoff, ifos, 950.0)
-    inj_set = InjectionSet(args.injection_file) if getattr(args, "injection_file", None) else None
+    inj_cache = {}
     psd_cache, basis_cache = OrderedDict(), OrderedDict()
     has_times = "times" in f
     has_dur = "template_duration" in f["waveparams"].dtype.names
@@ -287,14 +287,17 @@ def main():
             opt.sample_rate = 2048 if opt.sample_rate is None else opt.sample_rate
             opt.strain_high_pass = 11.0 if opt.strain_high_pass is None else opt.strain_high_pass
             opt.pad_data = 8 if opt.pad_data is None else opt.pad_data
+            inj_path = opt.injection_file
             opt.injection_file = None
             hdf_gate = opt.gating_file if (opt.gating_file and opt.gating_file.endswith((".hdf", ".h5"))) else None
             if hdf_gate is not None:
                 opt.gating_file = None
             ts = _read_strain_window(opt)
-            if inj_set is not None:
+            if inj_path is not None:
+                if inj_path not in inj_cache:
+                    inj_cache[inj_path] = InjectionSet(inj_path)
                 ts = TimeSeries(ts.numpy().copy(), delta_t=float(ts.delta_t), epoch=ts.start_time)
-                inj_set.apply(ts, ifo, f_lower=flow_map[ifo])
+                inj_cache[inj_path].apply(ts, ifo, f_lower=flow_map[ifo])
             if hdf_gate is not None:
                 ts = _apply_hdf_gates(ts, hdf_gate, ifo, opt.strain_high_pass)
 
