@@ -892,7 +892,8 @@ class CoherentHMFollowup:
             )
             return delays_s, fp_m, fc_m, tc_s, rho22
 
-        delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(self.sky_ra, self.sky_dec)
+        sky_ra_grid, sky_dec_grid = self.sky_ra, self.sky_dec
+        delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(sky_ra_grid, sky_dec_grid)
         n_keep = min(64, self.sky_points)
         sky_weight = float(self.log_w_sky[0])
         if len(self.ifos) >= 3 and self.sky_points >= 8:
@@ -907,7 +908,8 @@ class CoherentHMFollowup:
             ra_sub = np.mod(
                 self.sky_ra[top_c, None] + d_ra.ravel()[None, :] / np.maximum(np.cos(dec_sub), 0.1), 2.0 * np.pi
             )
-            delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(ra_sub.ravel(), dec_sub.ravel())
+            sky_ra_grid, sky_dec_grid = ra_sub.ravel(), dec_sub.ravel()
+            delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(sky_ra_grid, sky_dec_grid)
             sky_weight -= float(np.log(16.0))
         top_sky = np.argpartition(rho22_sky, -n_keep)[-n_keep:]
 
@@ -980,8 +982,8 @@ class CoherentHMFollowup:
             "rho_coh_phys_22": rho_coh_phys_22,
             "rho_null_phys_22": rho_null_phys_22,
             "rho_coh_hm": res_hm["max_rho_mf"],
-            "maxl_ra": float(self.sky_ra[top_sky[res_hm["best_sky"]]]),
-            "maxl_dec": float(self.sky_dec[top_sky[res_hm["best_sky"]]]),
+            "maxl_ra": float(sky_ra_grid[top_sky[res_hm["best_sky"]]]),
+            "maxl_dec": float(sky_dec_grid[top_sky[res_hm["best_sky"]]]),
             "maxl_cos_iota": float(self.cos_iota[res_hm["best_iota"]]),
         }
         if stage4_stat is not None:

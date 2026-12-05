@@ -959,6 +959,8 @@ class CoherentHMFollowupTest(unittest.TestCase):
         self.assertTrue(res_ok["evaluated"])
         self.assertLess(res_ok["rho_null_22"], 1.5)
         self.assertGreaterEqual(res_ok["stat5"], 15.0)
+        self.assertLess(abs(((res_ok["maxl_ra"] - 2.31 + np.pi) % (2.0 * np.pi)) - np.pi), 0.1)
+        self.assertLess(abs(res_ok["maxl_dec"] - (-0.42)), 0.1)
 
         sf_nan = dict(sf)
         arr = sf_nan["L1"].numpy().copy()
