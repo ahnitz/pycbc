@@ -683,7 +683,7 @@ class CoherentHMFollowup:
 
         return z_series, z_start, z_dt, gram_matrices
 
-    def _eval_grid_subset(self, z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=None):
+    def _eval_grid_subset(self, z_grid, gram_matrices, fp_mat, fc_mat, mode_indices=None, log_sky_weight=None):
         """Evaluate vectorized sky x dt x iota x psi x phi x D_L evidence integral.
 
         Parameters
@@ -698,6 +698,8 @@ class CoherentHMFollowup:
             Cross antenna patterns of shape ``(n_det, sky_points)``.
         mode_indices : sequence of int, optional
             Subset of mode indices to evaluate. Default is ``None`` (all modes).
+        log_sky_weight : float, optional
+            Log sky-pixel prior weight override. Default is ``None`` (coarse grid).
 
         Returns
         -------
@@ -751,9 +753,10 @@ class CoherentHMFollowup:
             lmax = np.max(li, axis=-1)
             log_d[s0:s1] = lmax + np.log(np.sum(np.exp(li - lmax[..., None]), axis=-1))
 
+        sky_w = float(self.log_w_sky[0]) if log_sky_weight is None else float(log_sky_weight)
         log_post = (
             log_d
-            + float(self.log_w_sky[0])
+            + sky_w
             + self.log_w_dt[None, :, None, None, None]
             + self.log_w_iota[None, None, :, None, None]
             + self.log_w_psi[None, None, None, :, None]
@@ -817,6 +820,12 @@ class CoherentHMFollowup:
         ):
             return {"evaluated": False, "stat5": float(stage4_stat), "delta_stat": 0.0}
 
+        # Guard against non-finite strain/PSD samples (e.g. GWOSC data dropouts near boundaries)
+        for ifo in self.ifos:
+            if not (np.all(np.isfinite(strain_fd[ifo].numpy())) and np.all(np.isfinite(psd_fd[ifo].numpy()))):
+                s4_val = 0.0 if stage4_stat is None else float(stage4_stat)
+                return {"evaluated": False, "stat5": s4_val, "delta_stat": 0.0}
+
         # Infer discrete per-IFO time-slide shifts identically on slide==0 and slide!=0
         anchor = ref_ifo if (ref_ifo is not None and ref_ifo in trig_times) else self.ifos[-1]
         ref_t = float(trig_times[anchor])
@@ -850,38 +859,56 @@ class CoherentHMFollowup:
         rho_incoh_22 = float(np.sqrt(max(0.0, rho_incoh_sq)))
 
         # Screen coarse sky grid down to top K=64 pixels by unconstrained 2-pol coherent SNR
-        delays = {
-            ifo: det.time_delay_from_earth_center(self.sky_ra, self.sky_dec, ref_time)
-            for ifo, det in self.detectors.items()
-        }
-        antenna_resp = {
-            ifo: self.detectors[ifo].antenna_pattern(self.sky_ra, self.sky_dec, 0.0, ref_time)
-            for ifo in self.ifos
-        }
-        fp_mat = np.stack([antenna_resp[ifo][0] for ifo in self.ifos], axis=0)
-        fc_mat = np.stack([antenna_resp[ifo][1] for ifo in self.ifos], axis=0)
-        tc_sky = np.mean([float(trig_times[ifo]) - slide_shifts[ifo] - delays[ifo] for ifo in self.ifos], axis=0)
-
-        z22_mid = np.stack(
-            [
-                _quadratic_interp_complex(
-                    z_series[ifo][i22], z_start[ifo], z_dt[ifo], tc_sky + delays[ifo] + slide_shifts[ifo]
-                )
-                for ifo in self.ifos
-            ],
-            axis=0,
-        )
         g22_vec = np.array([max(1e-12, float(np.real(gram_matrices[ifo][i22, i22]))) for ifo in self.ifos])
         sqrt_g = np.sqrt(g22_vec)[:, None]
-        wp, wc = fp_mat * sqrt_g, fc_mat * sqrt_g
-        wp2, wc2, wpc = np.sum(wp * wp, axis=0), np.sum(wc * wc, axis=0), np.sum(wp * wc, axis=0)
-        zp = np.sum(wp * (z22_mid / sqrt_g), axis=0)
-        zc = np.sum(wc * (z22_mid / sqrt_g), axis=0)
-        det_w = np.maximum(wp2 * wc2 - wpc * wpc, 1e-12)
-        rho22_sky = np.real(
-            (wc2 * zp * np.conj(zp) + wp2 * zc * np.conj(zc) - wpc * (zp * np.conj(zc) + zc * np.conj(zp))) / det_w
-        )
+
+        def _score_sky(ra_arr, dec_arr):
+            delays_s = {
+                ifo: det.time_delay_from_earth_center(ra_arr, dec_arr, ref_time)
+                for ifo, det in self.detectors.items()
+            }
+            ant_s = {
+                ifo: self.detectors[ifo].antenna_pattern(ra_arr, dec_arr, 0.0, ref_time)
+                for ifo in self.ifos
+            }
+            fp_m = np.stack([ant_s[ifo][0] for ifo in self.ifos], axis=0)
+            fc_m = np.stack([ant_s[ifo][1] for ifo in self.ifos], axis=0)
+            tc_s = np.mean([float(trig_times[ifo]) - slide_shifts[ifo] - delays_s[ifo] for ifo in self.ifos], axis=0)
+            z22_m = np.stack(
+                [
+                    _quadratic_interp_complex(
+                        z_series[ifo][i22], z_start[ifo], z_dt[ifo], tc_s + delays_s[ifo] + slide_shifts[ifo]
+                    )
+                    for ifo in self.ifos
+                ],
+                axis=0,
+            )
+            wp, wc = fp_m * sqrt_g, fc_m * sqrt_g
+            wp2, wc2, wpc = np.sum(wp * wp, axis=0), np.sum(wc * wc, axis=0), np.sum(wp * wc, axis=0)
+            zp, zc = np.sum(wp * (z22_m / sqrt_g), axis=0), np.sum(wc * (z22_m / sqrt_g), axis=0)
+            det_w = np.maximum(wp2 * wc2 - wpc * wpc, 1e-12)
+            rho22 = np.real(
+                (wc2 * zp * np.conj(zp) + wp2 * zc * np.conj(zc) - wpc * (zp * np.conj(zc) + zc * np.conj(zp))) / det_w
+            )
+            return delays_s, fp_m, fc_m, tc_s, rho22
+
+        delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(self.sky_ra, self.sky_dec)
         n_keep = min(64, self.sky_points)
+        sky_weight = float(self.log_w_sky[0])
+        if len(self.ifos) >= 3 and self.sky_points >= 8:
+            # Refine top coarse islands with 4x4 subpixels (~1.8 deg) for 3+ det timing
+            top_c = np.argpartition(rho22_sky, -8)[-8:]
+            step = np.sqrt(4.0 * np.pi / float(self.sky_points)) / 4.0
+            offs = np.array([-1.5, -0.5, 0.5, 1.5]) * step
+            d_dec, d_ra = np.meshgrid(offs, offs, indexing="ij")
+            dec_sub = np.clip(
+                self.sky_dec[top_c, None] + d_dec.ravel()[None, :], -0.5 * np.pi + 1e-4, 0.5 * np.pi - 1e-4
+            )
+            ra_sub = np.mod(
+                self.sky_ra[top_c, None] + d_ra.ravel()[None, :] / np.maximum(np.cos(dec_sub), 0.1), 2.0 * np.pi
+            )
+            delays, fp_mat, fc_mat, tc_sky, rho22_sky = _score_sky(ra_sub.ravel(), dec_sub.ravel())
+            sky_weight -= float(np.log(16.0))
         top_sky = np.argpartition(rho22_sky, -n_keep)[-n_keep:]
 
         fp_top, fc_top = fp_mat[:, top_sky], fc_mat[:, top_sky]
@@ -893,8 +920,8 @@ class CoherentHMFollowup:
                     z_series[ifo][m_idx], z_start[ifo], z_dt[ifo], tq
                 )
 
-        res_hm = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=None)
-        res_22 = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=(i22,))
+        res_hm = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=None, log_sky_weight=sky_weight)
+        res_22 = self._eval_grid_subset(z_grid, gram_matrices, fp_top, fc_top, mode_indices=(i22,), log_sky_weight=sky_weight)
 
         # Compute 2-polarization coherent & null SNR via pycbc.events.coherent
         s_best, k_best = res_22["best_sky"], res_22["best_dt"]

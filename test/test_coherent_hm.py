@@ -947,6 +947,28 @@ class CoherentHMFollowupTest(unittest.TestCase):
                     hc["foreground/stat"][1:3], hb["foreground/stat"][1:3], atol=1e-5
                 )
 
+    def test_nan_strain_guard_and_3det_refinement(self):
+        """Verify non-finite strain returns cleanly and 3-det 4x4 refinement curbs null residual."""
+        tc = 1414586476.8
+        sc = CoherentHMFollowup(ifos=["H1", "L1", "V1"], sky_points=768)
+        basis = sc.generate_basis_modes(20.0, 18.0, 0.1, 0.0, 0.125, 15.0, 950.0)
+        sf, pf, tf = _simulate_network_fd(
+            ["H1", "L1", "V1"], 20.0, 18.0, 0.1, 0.0, 2.31, -0.42, 0.5, 0.2, 0.4, 900.0, tc
+        )
+        res_ok = sc.evaluate_candidate(basis, sf, pf, tf, 15.0, 950.0, stage4_stat=15.0)
+        self.assertTrue(res_ok["evaluated"])
+        self.assertLess(res_ok["rho_null_22"], 1.5)
+        self.assertGreaterEqual(res_ok["stat5"], 15.0)
+
+        sf_nan = dict(sf)
+        arr = sf_nan["L1"].numpy().copy()
+        arr[10] = np.nan
+        sf_nan["L1"] = FrequencySeries(arr, delta_f=sf_nan["L1"].delta_f, epoch=sf_nan["L1"].epoch)
+        res_nan = sc.evaluate_candidate(basis, sf_nan, pf, tf, 15.0, 950.0, stage4_stat=11.25)
+        self.assertFalse(res_nan["evaluated"])
+        self.assertAlmostEqual(res_nan["stat5"], 11.25, places=6)
+        self.assertEqual(res_nan["delta_stat"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
