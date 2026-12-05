@@ -5,6 +5,7 @@ Convenience classes for accessing hdf5 trigger files
 import inspect
 import logging
 import pickle
+from functools import partial
 from io import BytesIO
 from itertools import chain
 
@@ -610,6 +611,7 @@ class SingleDetTriggers:
         filter_threshold=None,
         chunksize=10**6,
         filter_func=None,
+        ranking_kwargs=None,
     ):
         """
         Create a SingleDetTriggers instance
@@ -645,8 +647,18 @@ class SingleDetTriggers:
         chunksize : int , default 10**6
             Size of chunks to read in for the filter_rank / threshold.
 
+        filter_func : str, optional
+            Boolean expression evaluated against trigger or bank columns to
+            filter triggers. Default is None.
+
+        ranking_kwargs : dict, optional
+            Optional keyword arguments forwarded when evaluating
+            single-detector ranking functions in ``filter_rank`` and
+            ``get_ranking``. Default is None.
+
         """
         logger.info("Loading triggers")
+        self.ranking_kwargs = dict(ranking_kwargs) if ranking_kwargs is not None else {}
         self.trigs_f = HFile(trig_file, "r")
         self.trigs = self.trigs_f[detector]
         self.ntriggers = self.trigs["end_time"].size
@@ -674,8 +686,11 @@ class SingleDetTriggers:
             logger.info(
                 "Applying threshold of %.3f on %s", filter_threshold, filter_rank
             )
+            rank_fn = ranking.sngls_ranking_function_dict[filter_rank]
+            if self.ranking_kwargs:
+                rank_fn = partial(rank_fn, **self.ranking_kwargs)
             fcn_dsets = (
-                ranking.sngls_ranking_function_dict[filter_rank],
+                rank_fn,
                 ranking.reqd_datasets[filter_rank],
             )
             idx, _ = self.trigs_f.select(
@@ -1067,7 +1082,24 @@ class SingleDetTriggers:
         )
 
     def get_ranking(self, rank_name, **kwargs):
-        return ranking.get_sngls_ranking_from_trigs(self, rank_name, **kwargs)
+        """Calculate single-detector ranking values for masked triggers.
+
+        Parameters
+        ----------
+        rank_name : str
+            Name of the single-detector ranking statistic.
+        **kwargs
+            Optional keyword arguments merged over ``self.ranking_kwargs`` and
+            forwarded to :func:`pycbc.events.ranking.get_sngls_ranking_from_trigs`.
+
+        Returns
+        -------
+        numpy.ndarray
+            Array of single-detector ranking values.
+        """
+        merged_kwargs = dict(self.ranking_kwargs)
+        merged_kwargs.update(kwargs)
+        return ranking.get_sngls_ranking_from_trigs(self, rank_name, **merged_kwargs)
 
     def get_column(self, cname):
         """

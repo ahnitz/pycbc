@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -186,6 +188,159 @@ class TestIOHDF(unittest.TestCase):
         sdt2.mask = None
         sdt2.apply_mask([])
         self.assertEqual(int(sdt2.mask_size), 0)
+
+    def _write_context_trig_file(self, path, snrs, template_ids, end_times, boundaries):
+        n = len(snrs)
+        with HFile(path, "w") as hf:
+            grp = hf.create_group("H1")
+            grp.create_dataset("snr", data=np.asarray(snrs, dtype=np.float32))
+            grp.create_dataset("chisq", data=np.full(n, 2.0, dtype=np.float32))
+            grp.create_dataset("chisq_dof", data=np.full(n, 2, dtype=np.int32))
+            grp.create_dataset("sg_chisq", data=np.ones(n, dtype=np.float32))
+            grp.create_dataset("cont_chisq", data=np.ones(n, dtype=np.float32))
+            grp.create_dataset("cont_chisq_dof", data=np.ones(n, dtype=np.int32))
+            grp.create_dataset("hollow_rate_tid", data=np.zeros(n, dtype=np.float32))
+            grp.create_dataset(
+                "hollow_rate_tid_same", data=np.zeros(n, dtype=np.float32)
+            )
+            grp.create_dataset("hollow_min_lr_hi", data=np.zeros(n, dtype=np.float32))
+            grp.create_dataset(
+                "time_reversed_asym", data=np.full(n, 2.0, dtype=np.float32)
+            )
+            grp.create_dataset(
+                "end_time", data=np.asarray(end_times, dtype=np.float64)
+            )
+            grp.create_dataset(
+                "template_id", data=np.asarray(template_ids, dtype=np.int32)
+            )
+            grp.create_dataset(
+                "template_boundaries", data=np.asarray(boundaries, dtype=np.int32)
+            )
+
+    def test_singledettriggers_ranking_kwargs(self):
+        """Test ranking_kwargs propagation into filter_rank and get_ranking."""
+        from pycbc.io.hdf import SingleDetTriggers
+
+        with tempfile.TemporaryDirectory() as td:
+            trig_path = os.path.join(td, "trigs.hdf")
+            self._write_context_trig_file(
+                trig_path,
+                snrs=[7.0, 7.5, 8.0],
+                template_ids=[0, 0, 0],
+                end_times=[100.0, 101.0, 102.0],
+                boundaries=[0],
+            )
+            # Without b2_offset=4.0, tra=2.0 suppresses snr<=8.0 below 6.0
+            default_trigs = SingleDetTriggers(
+                trig_path,
+                "H1",
+                filter_rank="newsnr_sgveto_autochisq_context",
+                filter_threshold=6.0,
+            )
+            self.assertEqual(int(default_trigs.mask_size), 0)
+
+            # With b2_offset=4.0, all triggers survive filter_rank and get_ranking
+            offset_trigs = SingleDetTriggers(
+                trig_path,
+                "H1",
+                filter_rank="newsnr_sgveto_autochisq_context",
+                filter_threshold=6.0,
+                ranking_kwargs={"b2_offset": 4.0},
+            )
+            self.assertEqual(int(offset_trigs.mask_size), 3)
+            vals = offset_trigs.get_ranking("newsnr_sgveto_autochisq_context")
+            self.assertTrue(np.all(vals > 6.0))
+            override_vals = offset_trigs.get_ranking(
+                "newsnr_sgveto_autochisq_context", b2_offset=0.0
+            )
+            self.assertTrue(np.all(override_vals < 6.0))
+
+    def test_split_binned_forwards_statistic_keywords(self):
+        """Verify pycbc_fit_sngls_split_binned forwards --statistic-keywords."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        script_path = os.path.join(
+            repo_root, "bin", "all_sky_search", "pycbc_fit_sngls_split_binned"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            trig_path = os.path.join(td, "trigs.hdf")
+            bank_path = os.path.join(td, "bank.hdf")
+            out_path = os.path.join(td, "out.png")
+            self._write_context_trig_file(
+                trig_path,
+                snrs=[7.0, 7.0, 7.5, 8.0, 8.2, 8.5],
+                template_ids=[0, 1, 1, 1, 1, 2],
+                end_times=[99.0, 100.0, 101.0, 102.0, 103.0, 104.0],
+                boundaries=[0, 1, 5],
+            )
+            with HFile(bank_path, "w") as bf:
+                bf.create_dataset(
+                    "mass1", data=np.array([10.0, 20.0, 30.0], dtype=np.float32)
+                )
+                bf.create_dataset(
+                    "mass2", data=np.array([10.0, 15.0, 10.0], dtype=np.float32)
+                )
+                bf.create_dataset(
+                    "spin1z", data=np.array([0.0, 0.1, 0.2], dtype=np.float32)
+                )
+                bf.create_dataset(
+                    "spin2z", data=np.array([0.0, 0.1, 0.2], dtype=np.float32)
+                )
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = (
+                f"{repo_root}{os.pathsep}{env['PYTHONPATH']}"
+                if env.get("PYTHONPATH")
+                else repo_root
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "--trigger-file",
+                    trig_path,
+                    "--bank-file",
+                    bank_path,
+                    "--output-file",
+                    out_path,
+                    "--ifo",
+                    "H1",
+                    "--bin-param",
+                    "mtotal",
+                    "--num-bins",
+                    "1",
+                    "--bin-spacing",
+                    "linear",
+                    "--split-param-one",
+                    "eta",
+                    "--split-one-nbins",
+                    "1",
+                    "--split-param-two",
+                    "chi_eff",
+                    "--split-two-nbins",
+                    "1",
+                    "--stat-fit-threshold",
+                    "6.0",
+                    "--plot-lower-stat-limit",
+                    "6.0",
+                    "--fit-function",
+                    "exponential",
+                    "--sngl-ranking",
+                    "newsnr_sgveto_autochisq_context",
+                    "--statistic-keywords",
+                    "sngl_ranking_b2_offset:4.0",
+                    "alpha_below_thresh:5.0",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+            )
+            self.assertTrue(os.path.exists(out_path))
 
 
 suite = unittest.TestSuite()
