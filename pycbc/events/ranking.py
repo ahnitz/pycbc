@@ -703,15 +703,37 @@ def get_newsnr_sgveto_autochisq_timereversed(trigs, **kwargs):
     )
 
 
-def _apply_tier3b_penalty(vals, trigs):
+def _apply_tier3b_penalty(vals, trigs, tier3b_min_snr=None):
+    """Scale ranking values by precomputed ``tier3b_penalty``.
+
+    Parameters
+    ----------
+    vals : array_like
+        Base single-detector ranking statistic values.
+    trigs : dict of numpy.ndarray, h5py.Group, or SingleDetTriggers
+        Trigger mapping containing ``tier3b_penalty`` (and ``snr`` when
+        ``tier3b_min_snr`` is given).
+    tier3b_min_snr : float, optional
+        Minimum SNR threshold below which ``tier3b_penalty`` is treated as
+        ``1.0`` (unpenalized). Optional; default is None (apply
+        ``tier3b_penalty`` to all triggers).
+
+    Returns
+    -------
+    numpy.ndarray
+        Penalized ranking statistic values (float32).
+    """
     penalty = np.asarray(trigs["tier3b_penalty"][:], dtype=np.float64)
     penalty = np.where(np.isfinite(penalty), np.clip(penalty, 0.0, 1.0), 1.0)
+    if tier3b_min_snr is not None:
+        snr = np.asarray(trigs["snr"][:], dtype=np.float64)
+        penalty = np.where(snr < float(tier3b_min_snr), 1.0, penalty)
     return np.array(
         np.asarray(vals, dtype=np.float64) * penalty, ndmin=1, dtype=np.float32
     )
 
 
-def get_newsnr_sgveto_autochisq_tier3b(trigs, **kwargs):
+def get_newsnr_sgveto_autochisq_tier3b(trigs, tier3b_min_snr=None, **kwargs):
     """Calculate newsnr_sgveto_autochisq scaled by precomputed tier3b_penalty.
 
     Parameters
@@ -719,6 +741,9 @@ def get_newsnr_sgveto_autochisq_tier3b(trigs, **kwargs):
     trigs : dict of numpy.ndarray or h5py.Group
         Mapping holding single-detector trigger arrays including
         ``tier3b_penalty``.
+    tier3b_min_snr : float, optional
+        Minimum SNR below which ``tier3b_penalty`` is ignored (kept at
+        ``1.0``). Optional; default is None.
     **kwargs
         Keyword arguments forwarded to :func:`get_newsnr_sgveto_autochisq`.
 
@@ -727,10 +752,14 @@ def get_newsnr_sgveto_autochisq_tier3b(trigs, **kwargs):
     numpy.ndarray
         Array of re-weighted SNR values.
     """
-    return _apply_tier3b_penalty(get_newsnr_sgveto_autochisq(trigs, **kwargs), trigs)
+    return _apply_tier3b_penalty(
+        get_newsnr_sgveto_autochisq(trigs, **kwargs),
+        trigs,
+        tier3b_min_snr=tier3b_min_snr,
+    )
 
 
-def get_newsnr_sgveto_autochisq_context_tier3b(trigs, **kwargs):
+def get_newsnr_sgveto_autochisq_context_tier3b(trigs, tier3b_min_snr=None, **kwargs):
     """Calculate newsnr_sgveto_autochisq_context scaled by tier3b_penalty.
 
     Parameters
@@ -738,6 +767,9 @@ def get_newsnr_sgveto_autochisq_context_tier3b(trigs, **kwargs):
     trigs : dict of numpy.ndarray or h5py.Group
         Mapping holding single-detector trigger arrays including
         ``tier3b_penalty``.
+    tier3b_min_snr : float, optional
+        Minimum SNR below which ``tier3b_penalty`` is ignored (kept at
+        ``1.0``). Optional; default is None.
     **kwargs
         Keyword arguments forwarded to
         :func:`get_newsnr_sgveto_autochisq_context`.
@@ -748,7 +780,9 @@ def get_newsnr_sgveto_autochisq_context_tier3b(trigs, **kwargs):
         Array of re-weighted SNR values.
     """
     return _apply_tier3b_penalty(
-        get_newsnr_sgveto_autochisq_context(trigs, **kwargs), trigs
+        get_newsnr_sgveto_autochisq_context(trigs, **kwargs),
+        trigs,
+        tier3b_min_snr=tier3b_min_snr,
     )
 
 
