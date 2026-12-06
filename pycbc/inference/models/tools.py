@@ -15,6 +15,8 @@ from pycbc.detector import Detector
 from pycbc.distributions import JointDistribution
 from pycbc.types import TimeSeries
 
+from .marg_fast import make_distance_marg_quadrature
+
 logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
@@ -147,6 +149,7 @@ class DistMarg:
         marginalize_distance_param="distance",
         marginalize_distance_samples=int(1e4),
         marginalize_distance_interpolator=False,
+        marginalize_distance_quadrature=None,
         marginalize_distance_snr_range=None,
         marginalize_distance_density=None,
         marginalize_vector_params=None,
@@ -177,9 +180,16 @@ class DistMarg:
             Name of the parameter that is used to determine the distance.
             This might be 'distance' or a parameter which can be converted
             to distance by a provided univariate transformation.
-        marginalize_distance_interpolator: bool
+        marginalize_distance_interpolator: bool or str
             Use a pre-calculated interpolating function for the distance
-            marginalized likelihood.
+            marginalized likelihood (``True``), or ``"composite_gl"`` /
+            ``False`` for zero-setup composite Gauss-Legendre quadrature.
+        marginalize_distance_quadrature: bool or None
+            Explicitly enable (``True``) or disable (``False``) the
+            zero-setup composite Gauss-Legendre quadrature path when
+            ``marginalize_distance_interpolator`` is not ``True``. Defaults to
+            ``True`` whenever ``marginalize_distance_interpolator`` is
+            ``False`` or ``"composite_gl"``.
         marginalize_distance_snr_range: tuple of floats, (1, 50)
             The SNR range for the interpolating function to be defined in.
             If a sampler goes outside this range, the logl will be returned
@@ -373,6 +383,8 @@ class DistMarg:
         dist_ref = 0.5 * (dmax + dmin)
         self.dist_ref = dist_ref
         self.dist_locs = dist_locs
+        self.dist_bounds = (float(dmin), float(dmax))
+        self.dist_prior = dprior if dprior.params[0] == "distance" else None
         # the draw reads the prior as a density, so it can weight points the
         # setup grid does not have
         self.dist_density = dist_weights / (dist_locs[1] - dist_locs[0])
@@ -380,7 +392,22 @@ class DistMarg:
         self.distance_marginalization = dist_ref / dist_locs, dist_weights
         self.distance_interpolator = None
 
-        if str_to_bool(marginalize_distance_interpolator):
+        interp_mode = (
+            marginalize_distance_interpolator.strip().lower()
+            if isinstance(marginalize_distance_interpolator, str)
+            else None
+        )
+        if interp_mode in ("composite_gl", "gl", "quadrature"):
+            use_interpolator = False
+            use_quadrature = True
+        else:
+            use_interpolator = bool(str_to_bool(marginalize_distance_interpolator))
+            if marginalize_distance_quadrature is not None:
+                use_quadrature = bool(str_to_bool(marginalize_distance_quadrature))
+            else:
+                use_quadrature = not use_interpolator
+
+        if use_interpolator:
             setup_args = {}
             if marginalize_distance_snr_range:
                 setup_args["snr_range"] = marginalize_distance_snr_range
@@ -392,6 +419,17 @@ class DistMarg:
                 **setup_args,
             )
             self.distance_interpolator = i
+        elif use_quadrature:
+            logger.info("Using zero-setup composite Gauss-Legendre distance quadrature")
+            self.distance_interpolator = make_distance_marg_quadrature(
+                dref=dist_ref,
+                dmin=float(dmin),
+                dmax=float(dmax),
+                dist_prior=self.dist_prior,
+                dist_locs=self.dist_locs,
+                dist_density=self.dist_density,
+                phase=self.marginalize_phase,
+            )
 
         kwargs["static_params"]["distance"] = dist_ref
 
