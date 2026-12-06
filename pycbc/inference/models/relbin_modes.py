@@ -8,21 +8,9 @@ enabling fast, exact (< 1e-3 nats) log-likelihood and Fourier harmonic
 
 import math
 
-import lal
-import lalsimulation as ls
 import numpy as np
 
 from pycbc.detector import Detector
-from pycbc.inference.models.mode_generator import (
-    ALIGNED_22_APPROXIMANTS,
-    ALIGNED_HM_APPROXIMANTS,
-    COPREC_MODES_XPHM,
-    PREC_22_APPROXIMANTS,
-    PREC_HM_APPROXIMANTS,
-    JModeGenerator,
-    prune_modes_by_snr,
-    spin_weighted_y_m2,
-)
 from pycbc.inference.models.relbin import setup_bins
 from pycbc.inference.models.relbin_cpu import (
     data_mode_overlaps_shifted_c,
@@ -30,6 +18,12 @@ from pycbc.inference.models.relbin_cpu import (
     mode_overlap_matrix_c,
     q_prep_fused_c,
     summary_time_grid_c,
+)
+from pycbc.waveform.waveform_modes import (
+    get_fd_waveform_mode_sequence,
+    get_smooth_mode_carriers,
+    prune_modes_by_snr,
+    spin_weighted_y_m2,
 )
 
 
@@ -54,108 +48,17 @@ def _subdivide_bin_indices(freqs, fbin_ind, max_bin_df):
     return np.ascontiguousarray(edges, dtype=np.int64)
 
 
-def _smooth_carrier_from_mode(h_mode):
-    """Construct strictly positive-envelope smooth carrier from a single mode."""
-    amp = np.abs(h_mode)
-    max_a = float(np.max(amp))
-    floor = 1e-5 * max(max_a, 1e-60)
-    phase = np.where(
-        amp > 1e-9 * max(max_a, 1e-60),
-        h_mode / np.maximum(amp, 1e-300),
-        1.0 + 0j,
-    )
-    return np.sqrt(amp * amp + floor * floor) * phase
-
-
-def _build_smooth_carriers(freqs_act, fiducial_params, mode_gen):
-    """Build smooth per-harmonic carrier waveforms h_{0,c}(f) on freqs_act.
-
-    Aligned 22 and Pv2/Pv2_NRTidalv2 use 1 carrier (2,2).
-    Aligned HM (XHM) and Precessing HM (XPHM) use 5 carriers, one per
-    co-precessing mode (2,2), (2,1), (3,3), (3,2), (4,4), preventing
-    inter-harmonic chirp phase beating across all mass ratios.
-    """
-    n_f = len(freqs_act)
-    app = mode_gen.approximant
-
-    if app in ALIGNED_22_APPROXIMANTS:
-        jm = mode_gen.extract_modes(freqs_act, fiducial_params)
-        return _smooth_carrier_from_mode(jm.h_pos[0])[None, :]
-
-    if app in PREC_22_APPROXIMANTS:
-        f_amp_grid = np.geomspace(freqs_act[0], freqs_act[-1], min(512, n_f))
-        jm_g = mode_gen.extract_modes(f_amp_grid, fiducial_params)
-        p_rms2_g = np.sum(
-            np.abs(jm_g.h_pos) ** 2 + np.abs(jm_g.h_neg_conj) ** 2, axis=0
-        )
-        max_a = float(np.sqrt(np.max(p_rms2_g)))
-        floor = 1e-5 * max(max_a, 1e-60)
-        amp_g = np.sqrt(p_rms2_g + floor * floor)
-        amp = np.interp(freqs_act, f_amp_grid, amp_g)
-        m1_si, m2_si, dist_si, _, _, f_ref, s1, s2 = mode_gen._extract_params_si(
-            fiducial_params
-        )
-        is_tidal = "NRTidalv2" in app
-        pv_enum = ls.IMRPhenomPv2NRTidal_V if is_tidal else ls.IMRPhenomPv2_V
-        nrt_ver = ls.NRTidalv2_V if is_tidal else ls.NoNRT_V
-        extra = lal.CreateDict()
-        if is_tidal:
-            ls.SimInspiralWaveformParamsInsertTidalLambda1(
-                extra, float(fiducial_params.get("lambda1", 0.0))
-            )
-            ls.SimInspiralWaveformParamsInsertTidalLambda2(
-                extra, float(fiducial_params.get("lambda2", 0.0))
-            )
-        fv = mode_gen._make_fvec(freqs_act)
-        hp0, hc0 = ls.SimIMRPhenomPFrequencySequence(
-            fv,
-            s1[2],
-            s2[2],
-            0.0,
-            0.0,
-            m1_si,
-            m2_si,
-            dist_si,
-            0.0,
-            0.0,
-            f_ref,
-            pv_enum,
-            nrt_ver,
-            extra,
-        )
-        h_ref = hp0.data.data + 1j * hc0.data.data
-        a_ref = np.abs(h_ref)
-        phase = np.where(
-            a_ref > 1e-9 * max(float(np.max(a_ref)), 1e-60),
-            h_ref / np.maximum(a_ref, 1e-300),
-            1.0 + 0j,
-        )
-        return (amp * phase)[None, :]
-
-    if app in ALIGNED_HM_APPROXIMANTS:
-        jm = mode_gen.extract_modes(freqs_act, fiducial_params)
-        carriers = np.empty((len(jm.modes), n_f), dtype=np.complex128)
-        for c in range(len(jm.modes)):
-            carriers[c] = _smooth_carrier_from_mode(jm.h_pos[c])
-        return carriers
-
-    if app in PREC_HM_APPROXIMANTS:
-        m1_si, m2_si, dist_si, incl, phi_ref, f_ref, s1, s2 = (
-            mode_gen._extract_params_si(fiducial_params)
-        )
-        h_cp = mode_gen._extract_xphm_coprec(
-            freqs_act, m1_si, m2_si, dist_si, incl, phi_ref, f_ref, s1, s2
-        )
-        carriers = np.empty((len(mode_gen.coprec_modes), n_f), dtype=np.complex128)
-        for c in range(len(mode_gen.coprec_modes)):
-            carriers[c] = _smooth_carrier_from_mode(h_cp[c])
-        return carriers
-
-    raise ValueError(f"Unsupported approximant for carriers: {app}")
-
-
 class ModeRelBin:
     """Fast J-frame mode-by-mode relative-binning likelihood evaluator."""
+
+    def _extract_modes(self, freqs, params, split_coprec=False):
+        kw = dict(params, approximant=self.approximant, sample_points=freqs)
+        if self.prec_version is not None:
+            kw["phenomx_prec_version"] = self.prec_version
+        if self.f_ref is not None and "f_ref" not in kw:
+            kw["f_ref"] = self.f_ref
+        kw["split_coprec"] = split_coprec
+        return get_fd_waveform_mode_sequence(**kw)
 
     def __init__(
         self,
@@ -180,17 +83,14 @@ class ModeRelBin:
         self.ifos = tuple(data.keys())
         self.detectors = {ifo: Detector(ifo) for ifo in self.ifos}
         self.approximant = str(approximant)
+        self.prec_version = prec_version
         self.fiducial_params = dict(fiducial_params)
         if reference_distance is None:
             reference_distance = float(fiducial_params.get("distance", 100.0))
         self.reference_distance = float(reference_distance)
         self.fiducial_params["distance"] = self.reference_distance
-
-        f_ref = fiducial_params.get("f_ref", None)
-        self.mode_gen = JModeGenerator(
-            approximant=self.approximant, prec_version=prec_version, f_ref=f_ref
-        )
-        self.split_coprec = self.approximant in PREC_HM_APPROXIMANTS
+        self.f_ref = fiducial_params.get("f_ref", None)
+        self.split_coprec = True
 
         first_d = data[self.ifos[0]]
         self.df = float(first_d.delta_f)
@@ -217,7 +117,7 @@ class ModeRelBin:
 
         # Trim high-frequency tail using fiducial cumulative SNR^2 (99.999% + margin)
         freqs_cand = np.ascontiguousarray(freqs_full[k_lo : k_hi + 1], dtype=np.float64)
-        jm_fid_band = self.mode_gen.extract_modes(
+        jm_fid_band = self._extract_modes(
             freqs_cand, self.fiducial_params, split_coprec=self.split_coprec
         )
         p_fid_band = np.sum(
@@ -268,20 +168,21 @@ class ModeRelBin:
         bin_edges_c[-1] = n_act
         self.bin_edges_c = np.ascontiguousarray(bin_edges_c, dtype=np.int64)
 
-        carriers_act = _build_smooth_carriers(
-            freqs_act, self.fiducial_params, self.mode_gen
-        )
+        c_kw = dict(self.fiducial_params, approximant=self.approximant)
+        if self.prec_version is not None:
+            c_kw["phenomx_prec_version"] = self.prec_version
+        carriers_act, carrier_modes = get_smooth_mode_carriers(freqs_act, c_kw)
         self.n_carriers = carriers_act.shape[0]
         self.carriers_edges = np.ascontiguousarray(
             carriers_act[:, edge_lo], dtype=np.complex128
         )
         self.inv_carriers_edges = 1.0 / self.carriers_edges
 
-        # Mode pruning & carrier assignment
+        # Mode pruning & carrier assignment (pure metadata, zero allowlists)
         self.all_modes = jm_fid_band.modes
         self.is_aligned_single_stream = jm_fid_band.is_aligned_single_stream
         if prune_modes:
-            fid_edges = self.mode_gen.extract_modes(
+            fid_edges = self._extract_modes(
                 self.f_edges, self.fiducial_params, split_coprec=self.split_coprec
             )
             psd_e = np.zeros(len(self.f_edges), dtype=np.float64)
@@ -302,12 +203,15 @@ class ModeRelBin:
         self.active_modes = tuple(self.all_modes[i] for i in self.active_mode_indices)
         self.n_active_modes = len(self.active_modes)
 
-        if self.approximant in PREC_HM_APPROXIMANTS:
+        if jm_fid_band.coprec_indices is not None:
             all_cp = jm_fid_band.coprec_indices
             c_half = [int(all_cp[i]) for i in self.active_mode_indices]
-        elif self.approximant in ALIGNED_HM_APPROXIMANTS:
-            cp_map = {lm: idx for idx, lm in enumerate(COPREC_MODES_XPHM)}
-            c_half = [cp_map[self.active_modes[k]] for k in range(self.n_active_modes)]
+        elif self.n_carriers > 1:
+            cp_map = {lm: idx for idx, lm in enumerate(carrier_modes)}
+            c_half = [
+                cp_map.get(lm, min(self.n_carriers - 1, max(0, lm[0] - 2)))
+                for lm in self.active_modes
+            ]
         else:
             c_half = [0] * self.n_active_modes
 
@@ -753,7 +657,7 @@ class ModeRelBin:
         """Evaluate J-frame modes and return Fourier harmonics (c_n, q_n) at d_ref."""
         eval_p = dict(params)
         eval_p["distance"] = self.reference_distance
-        jmodes = self.mode_gen.extract_modes(
+        jmodes = self._extract_modes(
             self.f_edges, eval_p, split_coprec=self.split_coprec
         )
         r_edges = self._pack_streams_on_edges(jmodes)
@@ -773,7 +677,7 @@ class ModeRelBin:
         tc_mid = float(np.median(tc_arr))
         eval_p = dict(params)
         eval_p["distance"] = self.reference_distance
-        jmodes = self.mode_gen.extract_modes(
+        jmodes = self._extract_modes(
             self.f_edges, eval_p, split_coprec=self.split_coprec
         )
 

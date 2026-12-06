@@ -69,7 +69,9 @@ def add_custom_waveform(
         raise ValueError(f"Invalid domain ({domain}), should be 'time' or 'frequency'")
 
 
-def add_custom_waveform_modes(approximant, function, domain, force=False):
+def add_custom_waveform_modes(
+    approximant, function, domain, force=False, sequence=False, smooth=False
+):
     """
     Make custom waveform modes available to pycbc
 
@@ -90,33 +92,55 @@ def add_custom_waveform_modes(approximant, function, domain, force=False):
     Mode keys are normally (l, m). Plugins that split a multipole by a further
     harmonic index n may use (l, m, n), see parse_mode_array.
 
+    When ``sequence=True`` or ``smooth=True`` (for ``domain='frequency'``),
+    registers a sparse-frequency J-mode or smooth-mode sequence generator for
+    ``get_fd_waveform_mode_sequence``.
+
     Parameters
     ----------
     approximant : str
         The name of the waveform
     function : function
         The function to generate the modes. Takes the same keyword arguments
-        as get_td_waveform_modes/get_fd_waveform_modes.
+        as get_td_waveform_modes/get_fd_waveform_modes (or
+        get_fd_waveform_mode_sequence when ``sequence=True`` or ``smooth=True``).
     domain : str
         Either 'frequency' or 'time' to indicate the domain of the waveform.
     force : bool, False
         Overwrite an existing registration for this approximant.
+    sequence : bool, False
+        Register into the sparse-frequency mode sequence registry.
+    smooth : bool, False
+        Register into the smooth co-precessing mode sequence registry.
 
     """
-    from pycbc.waveform.waveform_modes import _mode_waveform_fd, _mode_waveform_td
+    from pycbc.waveform.waveform_modes import (
+        _mode_waveform_fd,
+        _mode_waveform_fd_sequence,
+        _mode_waveform_td,
+        _smooth_mode_waveform_fd,
+    )
 
     used = RuntimeError(
         f"Can't load plugin waveform modes {approximant}, the name is already in use."
     )
 
     if domain == "time":
+        if sequence or smooth:
+            raise ValueError("sequence/smooth mode plugins require domain='frequency'")
         if not force and (approximant in _mode_waveform_td):
             raise used
         _mode_waveform_td[approximant] = function
     elif domain == "frequency":
-        if not force and (approximant in _mode_waveform_fd):
+        if smooth:
+            reg = _smooth_mode_waveform_fd
+        elif sequence:
+            reg = _mode_waveform_fd_sequence
+        else:
+            reg = _mode_waveform_fd
+        if not force and (approximant in reg):
             raise used
-        _mode_waveform_fd[approximant] = function
+        reg[approximant] = function
     else:
         raise ValueError(f"Invalid domain ({domain}), should be 'time' or 'frequency'")
 
@@ -201,6 +225,16 @@ def retrieve_waveform_plugins():
     # Check for mode-by-mode fd waveforms (feed get_fd_waveform_modes)
     for plugin in entry_points(group="pycbc.waveform.fd_modes"):
         add_custom_waveform_modes(plugin.name, plugin.load(), "frequency")
+
+    # Check for sparse-frequency mode sequence waveforms
+    for plugin in entry_points(group="pycbc.waveform.fd_mode_sequence"):
+        add_custom_waveform_modes(
+            plugin.name, plugin.load(), "frequency", sequence=True
+        )
+
+    # Check for smooth co-precessing FD mode plugins
+    for plugin in entry_points(group="pycbc.waveform.smooth_fd_modes"):
+        add_custom_waveform_modes(plugin.name, plugin.load(), "frequency", smooth=True)
 
     # Check for mode-by-mode td waveforms (feed get_td_waveform_modes)
     for plugin in entry_points(group="pycbc.waveform.td_modes"):

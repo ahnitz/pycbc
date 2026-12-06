@@ -237,7 +237,15 @@ from pycbc.waveform.waveform import (
     td_waveform_to_fd_waveform,
     waveform_norm_exists,
 )
-from pycbc.waveform.waveform_modes import get_fd_waveform_modes, get_td_waveform_modes
+from pycbc.waveform.waveform_modes import (
+    JModeWaveform,
+    SmoothModeData,
+    fd_waveform_mode_sequence_approximants,
+    get_fd_waveform_mode_sequence,
+    get_fd_waveform_modes,
+    get_td_waveform_modes,
+    smooth_fd_mode_sequence_approximants,
+)
 
 retrieve_waveform_plugins()
 
@@ -247,11 +255,13 @@ __all__ = [
     "FailedWaveformError",
     "FilterBank",
     "FilterBankSkyMax",
+    "JModeWaveform",
     "LiveFilterBank",
     "NoWaveformError",
     "Parameter",
     "ParameterList",
     "RatioFilterBank",
+    "SmoothModeData",
     "TemplateBank",
     "_filter_time_lengths",
     "add_approximant_arg",
@@ -330,6 +340,7 @@ __all__ = [
     "fd_sequence",
     "fd_taper",
     "fd_to_td",
+    "fd_waveform_mode_sequence_approximants",
     "fd_waveform_params",
     "fd_waveform_sequence_params",
     "filter_approximants",
@@ -347,6 +358,7 @@ __all__ = [
     "get_fd_modes_from_freqtau",
     "get_fd_waveform",
     "get_fd_waveform_from_td",
+    "get_fd_waveform_mode_sequence",
     "get_fd_waveform_modes",
     "get_fd_waveform_sequence",
     "get_sgburst_waveform",
@@ -431,6 +443,7 @@ __all__ = [
     "sgburst_approximants",
     "side_bands",
     "sigma_cached",
+    "smooth_fd_mode_sequence_approximants",
     "spher_harms",
     "spin1_a",
     "spin1_azimuthal",

@@ -227,6 +227,7 @@ cythonext = [
     "pycbc.events.simd_threshold_cython",
     "pycbc.filter.simd_correlate_cython",
     "pycbc.waveform.decompress_cpu_cython",
+    "pycbc.waveform.waveform_modes_cpu",
     "pycbc.inference.models.relbin_cpu",
 ]
 ext = []

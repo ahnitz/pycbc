@@ -10,16 +10,16 @@ from scipy.special import logsumexp
 
 from pycbc.detector import Detector
 from pycbc.inference.models.marg_fast import marginalize_phase_distance_fft
-from pycbc.inference.models.mode_generator import (
-    JModeGenerator,
-    prune_modes_by_snr,
-    reconstruct_pols,
-    twist_smooth_modes_to_j,
-)
 from pycbc.inference.models.relbin_modes import ModeRelBin
 from pycbc.psd import aLIGOZeroDetHighPower
 from pycbc.types import FrequencySeries
 from pycbc.waveform import get_fd_waveform, get_fd_waveform_sequence
+from pycbc.waveform.waveform_modes import (
+    get_fd_waveform_mode_sequence,
+    prune_modes_by_snr,
+    reconstruct_pols,
+    twist_smooth_modes_to_j,
+)
 
 
 def _make_network_data(
@@ -114,12 +114,11 @@ class TestJModeGenerator(unittest.TestCase):
         wf_kw = dict(params)
         wf_kw["approximant"] = approximant
         wf_kw.setdefault("f_ref", 20.0)
-        if prec_version is not None and approximant == "IMRPhenomXPHM":
-            wf_kw.setdefault("f_ref", 20.0)
+        if prec_version is not None:
+            wf_kw["phenomx_prec_version"] = prec_version
         hp_ref, hc_ref = get_fd_waveform_sequence(sample_points=freqs, **wf_kw)
 
-        mg = JModeGenerator(approximant=approximant, prec_version=prec_version)
-        jm = mg.extract_modes(freqs, wf_kw)
+        jm = get_fd_waveform_mode_sequence(sample_points=freqs, **wf_kw)
         phi0 = jm.phi_aligned if jm.is_aligned_single_stream else 0.0
         hp_rec, hc_rec = reconstruct_pols(jm, phi0=phi0)
 
@@ -131,7 +130,7 @@ class TestJModeGenerator(unittest.TestCase):
         )
         self.assertLess(err_p, tol, f"{approximant} hp rel_err={err_p:.3e}")
         self.assertLess(err_c, tol, f"{approximant} hc rel_err={err_c:.3e}")
-        return mg, jm
+        return jm
 
     def test_aligned_22_and_hm_reconstruction(self):
         base = {
@@ -166,8 +165,8 @@ class TestJModeGenerator(unittest.TestCase):
             20.0,
             lp,
         )
-        jm_hm = JModeGenerator("IMRPhenomXHM").extract_modes(
-            freqs, dict(base, f_ref=20.0)
+        jm_hm = get_fd_waveform_mode_sequence(
+            approximant="IMRPhenomXHM", sample_points=freqs, **dict(base, f_ref=20.0)
         )
         hp_r, hc_r = reconstruct_pols(jm_hm, phi0=jm_hm.phi_aligned)
         self.assertLess(
@@ -199,8 +198,9 @@ class TestJModeGenerator(unittest.TestCase):
         hp_fd, hc_fd = get_fd_waveform(approximant="TaylorF2", **p_no_fref)
         f_fd = hp_fd.sample_frequencies.numpy()
         m_fd = (f_fd >= 20.0) & (f_fd < 512.0)
-        mg_tf2 = JModeGenerator("TaylorF2")
-        jm_tf2 = mg_tf2.extract_modes(f_fd[m_fd], p_no_fref)
+        jm_tf2 = get_fd_waveform_mode_sequence(
+            approximant="TaylorF2", sample_points=f_fd[m_fd], **p_no_fref
+        )
         hp_r, hc_r = reconstruct_pols(jm_tf2, phi0=jm_tf2.phi_aligned)
         self.assertLess(
             np.linalg.norm(hp_r - hp_fd.numpy()[m_fd])
@@ -346,8 +346,12 @@ class TestJModeGenerator(unittest.TestCase):
                 p["f_ref"],
                 lp,
             )
-            mg = JModeGenerator("IMRPhenomXPHM", prec_version=pv)
-            jm = mg.extract_modes(freqs, p)
+            jm = get_fd_waveform_mode_sequence(
+                approximant="IMRPhenomXPHM",
+                sample_points=freqs,
+                phenomx_prec_version=pv,
+                **p,
+            )
             hp_r, hc_r = reconstruct_pols(jm, phi0=0.0)
             ep = float(
                 np.linalg.norm(hp_r - hp_lal.data.data)
@@ -392,9 +396,11 @@ class TestJModeGenerator(unittest.TestCase):
             ("IMRPhenomXPHM", 300, p_xphm),
             ("IMRPhenomXPHM", 223, p_xphm),
         ):
-            mg = JModeGenerator(app, prec_version=pv)
-            jm_direct = mg.extract_modes(freqs, p_use, split_coprec=False)
-            sm = mg.extract_smooth_modes(freqs, p_use)
+            kw_sm = dict(p_use, approximant=app, sample_points=freqs)
+            if pv is not None:
+                kw_sm["phenomx_prec_version"] = pv
+            jm_direct = get_fd_waveform_mode_sequence(**kw_sm)
+            sm = get_fd_waveform_mode_sequence(smooth=True, **kw_sm)
             jm_tw = twist_smooth_modes_to_j(sm)
             err_p = float(
                 np.linalg.norm(jm_tw.h_pos - jm_direct.h_pos)
@@ -412,8 +418,9 @@ class TestJModeGenerator(unittest.TestCase):
             )
 
         # Verify SNR mode pruning drops negligible aligned/edge modes
-        mg_xphm = JModeGenerator("IMRPhenomXPHM")
-        jm_al = mg_xphm.extract_modes(freqs, p_al, split_coprec=False)
+        jm_al = get_fd_waveform_mode_sequence(
+            approximant="IMRPhenomXPHM", sample_points=freqs, **p_al
+        )
         keep = prune_modes_by_snr(jm_al, target_snr=20.0, tol_nats=1e-4)
         self.assertTrue(np.any(keep))
         self.assertLess(int(np.sum(keep)), len(jm_al.modes))
@@ -474,7 +481,7 @@ class TestModeRelBin(unittest.TestCase):
         n_rep = 50
         t1 = time.perf_counter()
         for _ in range(n_rep):
-            rb.mode_gen.extract_modes(rb.f_edges, eval_p, split_coprec=rb.split_coprec)
+            rb._extract_modes(rb.f_edges, eval_p, split_coprec=rb.split_coprec)
         mg_ms = (time.perf_counter() - t1) * 1000.0 / n_rep
 
         t1 = time.perf_counter()
