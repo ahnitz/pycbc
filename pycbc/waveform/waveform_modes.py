@@ -678,6 +678,7 @@ def _xp_prep(p, sf=False):
     lp = lal.CreateDict() if sf else _check_lal_pars(pe)
     if sf:
         ls, fsm, v = lalsimulation, pe.get("phenomx_final_spin_mod"), pv
+        # SpinTaylor (>=310) uses NNLO L->J conventions matching PrecVersion 102
         ls.SimInspiralWaveformParamsInsertPhenomXPrecVersion(lp, 102 if v >= 310 else v)
         if fsm is not None:
             ls.SimInspiralWaveformParamsInsertPhenomXPFinalSpinMod(lp, int(fsm))
@@ -781,14 +782,15 @@ def _xphm_extract(p, smooth=False, carriers=False):
     i0, fv = int(pre), _fv(np.concatenate(([0.5 * fr], freqs)) if pre else freqs)
     if use_msa:
         h_cp = np.empty((len(COPREC_MODES_XPHM), len(freqs)), dtype=np.complex128)
-        fn = ls.SimIMRPhenomXPHMFrequencySequence
+        fn, lpm = ls.SimIMRPhenomXPHMFrequencySequence, _check_lal_pars(pe)
+        ls.SimInspiralWaveformParamsInsertPhenomXReturnCoPrec(lpm, 1)
+        ma = ls.SimInspiralCreateModeArray()
         for i, (el, mp) in enumerate(COPREC_MODES_XPHM):
-            lpm, ma = _check_lal_pars(pe), ls.SimInspiralCreateModeArray()
-            ls.SimInspiralWaveformParamsInsertPhenomXReturnCoPrec(lpm, 1)
             ls.SimInspiralModeArrayActivateMode(ma, el, mp)
             ls.SimInspiralWaveformParamsInsertModeArray(lpm, ma)
             hpc, hcc = fn(fv, m1, m2, *s1, *s2, dist, inc, phr, fr, lpm)
             h_cp[i] = (hpc.data.data + 1j * hcc.data.data)[i0:]
+            ls.SimInspiralModeArrayDeactivateMode(ma, el, mp)
         if carriers:
             return np.array([_senv(r) for r in h_cp]), COPREC_MODES_XPHM
         nf = len(freqs)
@@ -870,12 +872,13 @@ def _pv2_fd_mode_sequence(**p):
     return JModeWaveform(freqs, J_MODES_L2, _PV2_INV @ hps, _PV2_INV @ hns, *meta)
 
 
-_mode_waveform_fd_sequence, _smooth_mode_waveform_fd = {}, {}
+_mode_waveform_fd_sequence, _smooth_mode_waveform_fd, _carrier_mode_fd = {}, {}, {}
 if lalsimulation is not None:
     for _a in ("IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor"):
         _frame_converters[_a] = (_s2j_x, _j2s_x)
         _mode_waveform_fd_sequence[_a] = lambda **p: _xphm_extract(p, False)
         _smooth_mode_waveform_fd[_a] = lambda **p: _xphm_extract(p, True)
+        _carrier_mode_fd[_a] = lambda **p: _xphm_extract(p, False, True)
     _mode_waveform_fd_sequence["IMRPhenomXHM"] = lambda **p: _xhm_extract(p, False)
     _smooth_mode_waveform_fd["IMRPhenomXHM"] = lambda **p: _xhm_extract(p, True)
     _pv2_j2s = lambda p, th, ph0, pj, _a0r, app, ex, per: (  # noqa: E731
@@ -1038,20 +1041,23 @@ def get_smooth_mode_carriers(freqs, params):
             return np.array([_senv(r) for r in h]), sm.coprec_modes
         except ValueError:
             pass
-    if app in ("IMRPhenomXPHM", "IMRPhenomXPHM-SpinTaylor") and lalsimulation:
-        return _xphm_extract(p, carriers=True)
-    f_amp = np.geomspace(fa[0], fa[-1], min(512, len(fa)))
-    jm_g = get_fd_waveform_mode_sequence(**{**p, "sample_points": Array(f_amp)})
-    pr2 = np.sum(np.abs(jm_g.h_pos) ** 2 + np.abs(jm_g.h_neg_conj) ** 2, axis=0)
-    flr = (1e-5 * max(float(np.sqrt(np.max(pr2))), 1e-60)) ** 2
-    amp = np.interp(fa, f_amp, np.sqrt(pr2 + flr))
-    zk = frozenset((*_SP_XY, "inclination", "coa_phase"))
-    pal = {k: (0.0 if k in zk else v) for k, v in p.items() if k != "sample_points"}
+    if app in _carrier_mode_fd:
+        return _carrier_mode_fd[app](**p)
     if app in _wf.fd_sequence:
-        d0 = _wf.get_fd_waveform_sequence(sample_points=fa, **pal)[0].data
-        hr = np.asarray(d0, np.complex128)
+        f_amp = np.geomspace(fa[0], fa[-1], min(512, len(fa)))
+        jm_g = get_fd_waveform_mode_sequence(**{**p, "sample_points": Array(f_amp)})
+        pr2 = np.sum(np.abs(jm_g.h_pos) ** 2 + np.abs(jm_g.h_neg_conj) ** 2, axis=0)
+        flr = (1e-5 * max(float(np.sqrt(np.max(pr2))), 1e-60)) ** 2
+        amp = np.interp(fa, f_amp, np.sqrt(pr2 + flr))
+        zk = frozenset((*_SP_XY, "inclination", "coa_phase"))
+        pal = {k: (0.0 if k in zk else v) for k, v in p.items() if k != "sample_points"}
+        hr = np.asarray(
+            _wf.get_fd_waveform_sequence(sample_points=fa, **pal)[0].data, np.complex128
+        )
     else:
         jmf = get_fd_waveform_mode_sequence(**p)
+        pr2 = np.sum(np.abs(jmf.h_pos) ** 2 + np.abs(jmf.h_neg_conj) ** 2, axis=0)
+        amp = np.sqrt(pr2 + (1e-5 * max(float(np.sqrt(np.max(pr2))), 1e-60)) ** 2)
         hr = jmf.h_pos[int(np.argmax(np.sum(np.abs(jmf.h_pos) ** 2, axis=1)))]
     ar = np.abs(hr)
     m0 = 1e-9 * max(float(np.max(ar)), 1e-60)
