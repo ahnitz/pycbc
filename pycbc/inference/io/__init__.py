@@ -33,6 +33,7 @@ from .cpnest import CPNestFile
 from .dynesty import DynestyFile
 from .emcee import EmceeFile
 from .emcee_pt import EmceePTFile
+from .games import GamesFile
 from .multinest import MultinestFile
 from .nautilus import NautilusFile
 from .nessai import NessaiFile
@@ -45,6 +46,7 @@ from .ultranest import UltranestFile
 logger = logging.getLogger(__name__)
 
 filetypes = {
+    GamesFile.name: GamesFile,
     EmceeFile.name: EmceeFile,
     EmceePTFile.name: EmceePTFile,
     PTEmceeFile.name: PTEmceeFile,

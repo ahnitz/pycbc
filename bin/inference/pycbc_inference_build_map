@@ -1,0 +1,706 @@
+#!/usr/bin/env python
+
+# Copyright (C) 2026 Alexander Harvey Nitz
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 3 of the License, or (at your
+# option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General
+# Public License for more details.
+
+"""
+Build the map the games6 sampler draws from.
+
+The map is a hierarchy of template banks, coarsest first, given with
+--bank-file, with every prior draw assigned to its closest template at the
+finest level.
+
+  1. GRAFT: each template is linked to every template of the level above
+     within reach of it.
+  2. PILOT: a few thousand separate draws are routed exactly, by descending
+     every qualifying link, to measure how draws scatter around the template
+     they belong to. That scatter whitens the coordinates the fill uses to
+     find a draw's nearest templates.
+  3. FILL: each draw goes to the best match among its --route-neighbours
+     nearest finest-level templates. Any deterministic routing gives an
+     unbiased map; this one finds the exact descent's best match for 99.6%
+     of draws at 64 neighbours, about 45x faster. The fill is checkpointed
+     block by block to <output>.part and resumes exactly, since each
+     block's draws depend only on how many precede it.
+
+The map stores each draw's leaf, not the draw: the draws are regenerated
+from the prior, the seed and each block's size when the map is read (see
+pycbc.inference.io.games).
+
+The banks, the map and the analysis must share one prior, PSD and band.
+Each level's match is read from its bank's minimal_match attribute.
+
+Example, the O4 BNS map. The banks, one per match level, with the tau0
+range covering the prior at the band's lower edge:
+
+    pycbc_brute_bank --input-config prior.ini --output-file bank_m0.99.hdf \\
+        --minimal-match 0.99 --tolerance 0.005 --buffer-length 2 \\
+        --sample-rate 2048 --low-frequency-cutoff 20 \\
+        --psd-low-frequency-cutoff 20 --tau0-cutoff-frequency 20 \\
+        --tau0-start T0 --tau0-end T1 --tau0-crawl 2*(T1-T0) \\
+        --tau0-threshold 2 --max-connections 2000 \\
+        --psd-model aLIGO175MpcT1800545
+
+and then the map:
+
+    pycbc_inference_build_map --verbose \\
+        --config-file prior.ini --output map.hdf \\
+        --bank-file bank_m0.8.hdf bank_m0.9.hdf bank_m0.97.hdf bank_m0.99.hdf \\
+        --sample-size 80000000 --block 500000 \\
+        --low-frequency-cutoff 20 --high-frequency-cutoff 1024 \\
+        --psd-model aLIGO175MpcT1800545 --match-precision single \\
+        --seed 1 --nprocesses 24
+"""
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import argparse
+import contextlib
+import logging
+import subprocess
+import sys
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+import h5py
+import numpy
+from scipy.spatial import cKDTree
+
+import pycbc
+from pycbc import transforms
+from pycbc.distributions import read_params_from_config
+from pycbc.inference.io.games import (
+    draw_map_block,
+    map_block_checksum,
+    map_block_points,
+    map_prior,
+    write_map_points,
+)
+from pycbc.psd import from_cli, insert_psd_option_group
+from pycbc.types.config import InterpolatingConfigParser
+from pycbc.waveform import get_fd_waveform
+
+logger = logging.getLogger(__name__)
+
+_G = {}
+
+
+def whiten_padded(h_slice, psd_slice, kmin, kmax, nfft):
+    """
+    PSD-whiten and unit-normalise a [kmin:kmax] waveform slice, and
+    zero-pad it to nfft for the time-maximising IFFT. Dividing by sqrt(PSD)
+    means a pair of stored vectors carries one factor of the PSD.
+    """
+    n = abs((h_slice.conj() * h_slice / psd_slice).sum() ** 0.5)
+    out = numpy.zeros(nfft, dtype=complex)
+    out[kmin:kmax] = (h_slice / numpy.sqrt(psd_slice)) / n
+    return out
+
+
+def source_version():
+    """The commit of the pycbc checkout this runs from, if it is one."""
+    try:
+        return subprocess.check_output(
+            [
+                "git",
+                "-C",
+                os.path.dirname(pycbc.__file__),
+                "describe",
+                "--always",
+                "--dirty",
+                "--abbrev=12",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def make_rep(params):
+    """Whitened, unit-norm, zero-padded representative for one point."""
+    p = dict(params)
+    p.update(_G["stat"])
+    hp, _hc = get_fd_waveform(delta_f=_G["delta_f"], **p)
+    hp.resize(_G["kmax"])
+    return whiten_padded(
+        hp.numpy()[_G["kmin"] : _G["kmax"]],
+        _G["psd"],
+        _G["kmin"],
+        _G["kmax"],
+        _G["nfft"],
+    )
+
+
+def route_one(params):
+    """
+    Pool worker: place one draw. The structure is frozen, so all that
+    comes back is the leaf id; route_multi is defined below."""
+    return route_multi(params)
+
+
+def all_fields(samples, i):
+    return {k: float(samples[k][i]) for k in samples.dtype.names}
+
+
+def route(rows, worker):
+    """Map worker over rows, on --nprocesses processes."""
+    if args.nprocesses > 1:
+        with Pool(args.nprocesses) as pool:
+            return list(
+                pool.imap(
+                    worker, rows, chunksize=max(1, len(rows) // (args.nprocesses * 8))
+                )
+            )
+    return [worker(r) for r in rows]
+
+
+def link_one(item):
+    """Pool worker: the level d-1 nodes within radius of node i at level d."""
+    d, i, radius = item
+    m = _match(_G["reps"][d - 1], _G["reps"][d][i])
+    return numpy.where(m >= radius)[0], int(numpy.argmax(m))
+
+
+parser = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+)
+pycbc.add_common_pycbc_options(parser)
+parser.add_argument(
+    "--config-file",
+    required=True,
+    help="pycbc inference config giving the prior the draws "
+    "come from; must match the banks",
+)
+parser.add_argument(
+    "--bank-file",
+    nargs="+",
+    required=True,
+    help="the template bank of each level, coarsest first",
+)
+parser.add_argument(
+    "--output",
+    required=True,
+    help="one self-contained map: tiles, point clouds, and "
+    "the multi-parent level structure",
+)
+parser.add_argument("--sample-size", type=int, required=True)
+parser.add_argument(
+    "--block",
+    type=int,
+    default=200000,
+    help="draws per progress block. Nothing is created while "
+    "filling, so this only sets reporting granularity",
+)
+parser.add_argument("--low-frequency-cutoff", type=float, default=20.0)
+parser.add_argument("--high-frequency-cutoff", type=float, default=1000.0)
+parser.add_argument("--delta-f", type=float, default=2.0)
+parser.add_argument(
+    "--thresholds",
+    type=float,
+    nargs="+",
+    help="match of each level, coarsest first, for banks that do not record "
+    "their minimal_match",
+)
+parser.add_argument(
+    "--link-margin",
+    type=float,
+    default=0.02,
+    help="extra angle on the link radius, for the banks "
+    "being stochastic coverings with a tolerance "
+    "rather than exact ones",
+)
+parser.add_argument(
+    "--match-below",
+    type=float,
+    default=0.98,
+    help="levels at or below this use time-maximized match "
+    "when grafting; above it the cheaper overlap",
+)
+parser.add_argument(
+    "--finalise-at",
+    type=int,
+    help="write the map from the first N draws already in the checkpoint "
+    "and stop, leaving the checkpoint so the fill can continue",
+)
+parser.add_argument(
+    "--match-precision",
+    choices=("double", "single"),
+    default="double",
+    help="Precision of the match FFT. single is ~4x faster and moves match "
+    "values by <1e-4, which only matters for a point sitting exactly on "
+    "a descent radius. Verify routing before using it on a new space.",
+)
+parser.add_argument(
+    "--nprocesses",
+    type=int,
+    default=1,
+    help="processes for the fill",
+)
+parser.add_argument(
+    "--route-neighbours",
+    type=int,
+    default=64,
+    help="finest-level templates, nearest in the pilot's whitened "
+    "coordinates, among which each draw takes its best match",
+)
+parser.add_argument(
+    "--pilot-draws",
+    type=int,
+    default=20000,
+    help="draws routed exactly to set the fill's coordinates; they come "
+    "from their own part of the seed's stream and are not stored",
+)
+parser.add_argument("--seed", type=int, default=0)
+insert_psd_option_group(parser, include_data_options=False)
+args = parser.parse_args()
+
+pycbc.init_logging(args.verbose)
+
+delta_f = args.delta_f
+kmin = int(args.low_frequency_cutoff / delta_f)
+kmax = int(args.high_frequency_cutoff / delta_f)
+nfft = 2 * kmax
+
+cp = InterpolatingConfigParser([args.config_file])
+var, stat = read_params_from_config(
+    cp, vargs_section="variable_params", sargs_section="static_params"
+)
+psd = from_cli(args, kmax + 1, delta_f, args.low_frequency_cutoff - 5)[
+    kmin:kmax
+].numpy()
+_G.update(stat=stat, psd=psd, nfft=nfft, kmin=kmin, kmax=kmax, delta_f=delta_f)
+config_text = Path(args.config_file).read_text()
+prior = map_prior(config_text)
+wft = (
+    transforms.read_transforms_from_config(cp, "waveform_transforms")
+    if any(cp.get_subsections("waveform_transforms"))
+    else None
+)
+
+# ---------------- step 1: levels and links ----------------
+# Each level is a bank, so coverage is guaranteed rather than incidental.
+# A node links to EVERY parent within
+#     acos(M_leaf) + acos(M_d)  (+ a margin)
+# not just its closest. Mismatch is an angle and obeys the triangle
+# inequality, so if a node is the best for some point, every parent that
+# point could descend through lies inside that radius. The margin covers
+# the bank being a stochastic covering with its own tolerance rather than
+# an exact one.
+bank_files = list(args.bank_file)
+banks, reps, thr = [], [], []
+for f in bank_files:
+    with h5py.File(f, "r") as h:
+        thr.append(float(h.attrs.get("minimal_match", numpy.nan)))
+        n = len(h[var[0]])
+        # a bank template has no waveform_transforms applied, so take
+        # mass1/mass2 from the bank itself
+        extra = [k for k in ("mass1", "mass2") if k in h]
+        banks.append([{p: float(h[p][i]) for p in list(var) + extra} for i in range(n)])
+    logger.info("bank %s: %i templates", f, len(banks[-1]))
+nlev = len(banks)
+for d, b in enumerate(banks):
+    reps.append(numpy.array([make_rep(t)[kmin:kmax] for t in b]))
+    logger.info("level %i representatives built", d)
+
+if args.thresholds:
+    if len(args.thresholds) != nlev:
+        raise ValueError("need one --thresholds value per bank")
+    thr = list(args.thresholds)
+elif not numpy.all(numpy.isfinite(thr)):
+    raise ValueError("a bank does not record its minimal_match; give --thresholds")
+leaf_ang = numpy.arccos(thr[-1])
+margin = args.link_margin
+
+
+_CDTYPE = numpy.complex64 if args.match_precision == "single" else numpy.complex128
+
+
+def _match(A, b):
+    """time-maximized match of b against every row of A, both banded"""
+    P = numpy.zeros((len(A), nfft), dtype=_CDTYPE)
+    P[:, kmin:kmax] = A
+    x = numpy.zeros(nfft, dtype=_CDTYPE)
+    x[kmin:kmax] = b
+    return numpy.abs(numpy.fft.ifft(numpy.conj(P) * x[None, :], axis=1) * nfft).max(
+        axis=1
+    )
+
+
+_G.update(reps=reps)
+links = [None]
+for d in range(1, nlev):
+    radius = numpy.cos(leaf_ang + numpy.arccos(thr[d - 1]) + margin)
+    lk = []
+    rescued = 0
+    for par, best in route([(d, i, radius) for i in range(len(reps[d]))], link_one):
+        if not len(par):
+            # No parent inside the radius. The node would be unreachable by
+            # any descent and its points would go silently elsewhere, so
+            # fall back to the closest parent: worse than the radius
+            # guarantee, but reachable, and it is reported.
+            par = numpy.array([best])
+            rescued += 1
+        lk.append(par.astype(numpy.int32))
+    npar = numpy.array([len(x) for x in lk])
+    if rescued:
+        logger.warning(
+            "level %i: %i node(s) had no parent within the "
+            "radius and were attached to their closest",
+            d,
+            rescued,
+        )
+    logger.info(
+        "links level %i -> %i: radius %.4f, parents per node "
+        "median %.1f max %i, min %i",
+        d,
+        d - 1,
+        radius,
+        numpy.median(npar),
+        npar.max(),
+        npar.min(),
+    )
+    links.append(lk)
+
+# cumulative radius: to be sure of reaching the best leaf from level d, a
+# point must keep every node there within the leaf radius plus every link
+# radius below it
+cum = [0.0] * nlev
+acc = leaf_ang
+for d in range(nlev - 1, -1, -1):
+    cum[d] = numpy.cos(acc)
+    if d > 0:
+        acc += numpy.arccos(thr[d - 1]) + margin
+logger.info("descent radii per level: %s", [f"{c:.4f}" for c in cum])
+# invert the parent lists: for each node at level d-1, the level d nodes
+# that name it as a parent. The descent wants the children of the live
+# candidates, and finding them by scanning every node at the level costs
+# one set test per node per draw, which is what dominates the fill once the
+# leaf level is large.
+kids_of = [None]
+for d in range(1, nlev):
+    acc = [[] for _ in range(len(reps[d - 1]))]
+    for i, ps in enumerate(links[d]):
+        for q in ps:
+            acc[int(q)].append(i)
+    kids_of.append([numpy.array(x, dtype=numpy.int32) for x in acc])
+
+_G.update(
+    reps=reps,
+    links=links,
+    cum=cum,
+    nlev=nlev,
+    kids_of=kids_of,
+    kmin=kmin,
+    kmax=kmax,
+    nfft=nfft,
+)
+
+
+def route_multi(params):
+    """
+    Follow EVERY qualifying link down and return the best leaf.
+
+    Single-path descent takes the closest child at each level, which can
+    send a point into a subtree that does not hold its closest leaf when it
+    sits near a cell boundary. Keeping every node inside the cumulative
+    radius removes that.
+    """
+    x = make_rep(params)[_G["kmin"] : _G["kmax"]]
+    cand = numpy.where(_match(_G["reps"][0], x) >= _G["cum"][0])[0]
+    if not len(cand):
+        cand = numpy.array([int(numpy.argmax(_match(_G["reps"][0], x)))])
+    for d in range(1, _G["nlev"]):
+        ko = _G["kids_of"][d]
+        groups = [ko[int(p)] for p in cand]
+        kids = numpy.unique(numpy.concatenate(groups)).tolist() if groups else []
+        if not kids:
+            return -1, -1.0
+        m = _match(_G["reps"][d][kids], x)
+        keep = m >= _G["cum"][d]
+        if not keep.any():
+            keep = m >= m.max()
+        cand = numpy.array(kids)[keep]
+        last = m[keep]
+    j = int(numpy.argmax(last))
+    return int(cand[j]), float(last[j])
+
+
+def _match_interp(A, b):
+    """
+    Time- and phase-maximized match of b against every row of A, both
+    banded, with the peak interpolated between time samples, so that close
+    competitors are not decided by where the sampling grid falls.
+    """
+    P = numpy.zeros((len(A), nfft), dtype=_CDTYPE)
+    P[:, kmin:kmax] = numpy.conj(A) * b
+    z = numpy.abs(numpy.fft.ifft(P, axis=1)) * nfft
+    k = z.argmax(1)
+    i = numpy.arange(len(z))
+    y0, y1, y2 = z[i, k - 1], z[i, k], z[i, (k + 1) % nfft]
+    den = y0 - 2 * y1 + y2
+    d = numpy.where(den < 0, 0.5 * (y0 - y2) / numpy.where(den < 0, den, -1.0), 0.0)
+    return y1 - 0.25 * (y0 - y2) * d
+
+
+def route_near(item):
+    """Pool worker: the best match among a draw's nearest leaf templates."""
+    params, x = item
+    rep_x = make_rep(params)[_G["kmin"] : _G["kmax"]]
+    _, cand = _G["tree"].query(x @ _G["W"], k=_G["K"])
+    m = _match_interp(_G["reps"][-1][cand], rep_x)
+    j = int(numpy.argmax(m))
+    return int(cand[j]), float(m[j])
+
+
+# ---------------- step 2: pilot ----------------
+# The pilot's draws start 2**31 into the seed's stream, well clear of the
+# map's own, and are routed exactly; the scatter of each around its leaf's
+# template sets the coordinates the fill searches for neighbours in.
+PILOT_START = 2**31
+leafT = numpy.array([[t[p] for p in var] for t in banks[-1]])
+raw = draw_map_block(prior, args.seed, PILOT_START, args.pilot_draws)
+s_ = transforms.apply_transforms(raw, wft) if wft else raw
+pilot = route([all_fields(s_, i) for i in range(args.pilot_draws)], route_one)
+pid = numpy.array([g[0] for g in pilot])
+xp = numpy.column_stack([raw[p] for p in var])[pid >= 0]
+ev, V = numpy.linalg.eigh(numpy.cov((xp - leafT[pid[pid >= 0]]).T))
+W = V / numpy.sqrt(ev)
+_G.update(tree=cKDTree(leafT @ W), W=W, K=min(args.route_neighbours, len(leafT)))
+logger.info(
+    "pilot: %i draws routed exactly; filling by the best of the %i nearest templates",
+    args.pilot_draws,
+    _G["K"],
+)
+
+# ---------------- step 3: fill ----------------
+# Each block is appended to the checkpoint as it is routed, and `done` is
+# recorded after the write. A block's draws are a pure function of how
+# many draws precede it, so resuming reproduces the run exactly, and a
+# checkpoint from a shorter fill is a valid start for a longer one. The
+# checkpoint refuses to resume onto a different configuration.
+ckpt_path = args.output + ".part"
+ckpt_key = {
+    "sample_size": int(args.sample_size),
+    "block": int(args.block),
+    "seed": int(args.seed),
+    "nlev": int(nlev),
+    "leaves": len(reps[-1]),
+    "config": str(args.config_file),
+    "banks": ",".join(bank_files),
+    "thresholds": ",".join(f"{t:.6g}" for t in thr),
+    "match_precision": str(args.match_precision),
+    "route_neighbours": int(args.route_neighbours),
+    "pilot_draws": int(args.pilot_draws),
+}
+
+done = 0
+ck = None
+if os.path.exists(ckpt_path):
+    try:
+        ck = h5py.File(ckpt_path, "r+")
+        # sample_size is not compared: a shorter fill is a prefix of a longer one
+        bad = [
+            k
+            for k, v in ckpt_key.items()
+            if k != "sample_size" and str(ck.attrs.get(k, "")) != str(v)
+        ]
+        if not bad and int(ck.attrs["done"]) > args.sample_size:
+            bad = ["sample_size (checkpoint holds more draws than requested)"]
+        if bad:
+            logger.warning(
+                "checkpoint %s was built with different %s; ignoring it",
+                ckpt_path,
+                ", ".join(bad),
+            )
+            ck.close()
+            os.remove(ckpt_path)
+            ck = None
+        else:
+            done = int(ck.attrs["done"])
+            logger.info(
+                "resuming from %s at %i/%i draws", ckpt_path, done, args.sample_size
+            )
+    except Exception as e:
+        logger.warning("cannot read checkpoint %s (%s); starting over", ckpt_path, e)
+        ck = None
+if ck is None:
+    ck = h5py.File(ckpt_path, "w")
+    ck.create_dataset(
+        "ids",
+        shape=(0,),
+        maxshape=(None,),
+        dtype=numpy.int32,
+        chunks=(min(args.block, 1 << 20),),
+    )
+    ck.create_dataset(
+        "m",
+        shape=(0,),
+        maxshape=(None,),
+        dtype=numpy.float32,
+        chunks=(min(args.block, 1 << 20),),
+    )
+    ck.create_dataset("block_draws", shape=(0,), maxshape=(None,), dtype=numpy.int64)
+    ck.create_dataset("checksum", shape=(0,), maxshape=(None,), dtype="S40")
+    for k, v in ckpt_key.items():
+        ck.attrs[k] = v
+    ck.attrs["done"] = 0
+
+if args.finalise_at:
+    if args.finalise_at > done:
+        raise ValueError(
+            f"--finalise-at {args.finalise_at} but the checkpoint only holds {done}"
+        )
+    logger.info(
+        "finalising from the checkpoint at %i of its %i draws; the "
+        "checkpoint is left in place",
+        args.finalise_at,
+        done,
+    )
+    n_use = args.finalise_at
+else:
+    n_use = args.sample_size
+
+t0 = time.perf_counter()
+done0 = done
+while not args.finalise_at and done < args.sample_size:
+    n = min(args.block, args.sample_size - done)
+    raw = draw_map_block(prior, args.seed, done, n)
+    s_ = transforms.apply_transforms(raw, wft) if wft else raw
+    xs = numpy.column_stack([raw[p] for p in var])
+    got = route([(all_fields(s_, i), xs[i]) for i in range(n)], route_near)
+    ids = numpy.array([g[0] for g in got], dtype=numpy.int32)
+    ms = numpy.array([g[1] for g in got], dtype=numpy.float32)
+    # grow, write, THEN record done: a kill between the two leaves the extra
+    # rows to be overwritten on resume rather than counted twice
+    for name, arr in (("ids", ids), ("m", ms)):
+        d = ck[name]
+        d.resize(done + n, axis=0)
+        d[done : done + n] = arr
+    # the blocks already recorded up to `done`; an entry past it is a block
+    # whose draws were never counted, and is overwritten
+    drawn = numpy.cumsum(ck["block_draws"][:])
+    nb = int(numpy.searchsorted(drawn, done, side="right"))
+    if nb and drawn[nb - 1] != done:
+        raise RuntimeError("the checkpoint's blocks do not add up to its draws")
+    for name, val in (
+        ("block_draws", n),
+        ("checksum", map_block_checksum(map_block_points(raw, var))),
+    ):
+        ck[name].resize(nb + 1, axis=0)
+        ck[name][nb] = val
+    ck.attrs["done"] = done + n
+    ck.flush()
+    done += n
+    el = time.perf_counter() - t0
+    logger.info(
+        "fill: %i/%i | %.0f draws/s",
+        done,
+        args.sample_size,
+        (done - done0) / el if el > 0 else 0.0,
+    )
+
+all_id = ck["ids"][:n_use]
+all_m = ck["m"][:n_use]
+cum_draws = numpy.cumsum(ck["block_draws"][:])
+nblock = int(numpy.searchsorted(cum_draws, n_use, side="left")) + 1
+block_draws = ck["block_draws"][:nblock].tolist()
+checksums = [c.decode() for c in ck["checksum"][:nblock]]
+ck.close()
+lost = int((all_id < 0).sum())
+if lost:
+    logger.warning("%i draws could not be placed", lost)
+counts = numpy.bincount(all_id[all_id >= 0], minlength=len(reps[-1]))
+logger.info(
+    "points per leaf: min=%i median=%i max=%i total=%i empty=%i",
+    counts.min(),
+    int(numpy.median(counts)),
+    counts.max(),
+    counts.sum(),
+    int((counts == 0).sum()),
+)
+placed_m = all_m[all_id >= 0]
+for q in (0.0, 1.0, 5.0, 50.0):
+    logger.info("achieved match p%g = %.4f", q, numpy.percentile(placed_m, q))
+logger.info(
+    "draws below the leaf threshold %.2f: %.3f%%",
+    thr[-1],
+    100 * (placed_m < thr[-1]).mean(),
+)
+
+# sample_size is the number of prior draws the map represents, which the
+# sampler's evidence normalises by: the draws used, unplaced ones included
+meta = {
+    "config": config_text,
+    "sample_size": int(n_use),
+    "requested_sample_size": int(args.sample_size),
+    "low_frequency_cutoff": float(args.low_frequency_cutoff),
+    "high_frequency_cutoff": float(args.high_frequency_cutoff),
+    "delta_f": float(delta_f),
+    "thresholds": ",".join(f"{t:g}" for t in thr),
+    "link_margin": float(args.link_margin),
+    "router": f"best interpolated-peak match among the {_G['K']} nearest "
+    "finest-level templates, in coordinates whitened by the pilot",
+    "route_neighbours": int(_G["K"]),
+    "route_whitening": W.ravel(),
+    "pilot_draws": int(args.pilot_draws),
+    "banks": ",".join(bank_files),
+    "command": " ".join(sys.argv),
+    "pycbc_source": source_version(),
+}
+
+logger.info("writing %s", args.output)
+with h5py.File(args.output, "w") as out:
+    for k_, v_ in meta.items():
+        out.attrs[k_] = v_
+    write_map_points(out, all_id, var, args.seed, block_draws, checksums)
+    # the tiles the sampler cuts on are the finest bank
+    for p in var:
+        out[f"bank/{p}"] = numpy.array([t[p] for t in banks[-1]], dtype=numpy.float64)
+
+    # Levels and links as flat arrays. A node can have several parents, so
+    # the hierarchy is an adjacency list rather than a nesting; storing it
+    # as one array per level also avoids the group-per-node layout, which
+    # on the online builder's output was 99.6% HDF5 metadata.
+    for d in range(nlev):
+        g = out.create_group(f"level_{d}")
+        g.attrs["threshold"] = float(thr[d])
+        g.attrs["descent_radius"] = float(cum[d])
+        for p in var:
+            g[f"param_{p}"] = numpy.array([t[p] for t in banks[d]], dtype=numpy.float64)
+        if d:
+            flat = (
+                numpy.concatenate(links[d])
+                if len(links[d])
+                else numpy.zeros(0, dtype=numpy.int32)
+            )
+            off = numpy.zeros(len(links[d]) + 1, dtype=numpy.int64)
+            off[1:] = numpy.cumsum([len(x) for x in links[d]])
+            g["parents"] = flat.astype(numpy.int32)
+            g["parent_offset"] = off
+    out["leaf_n_points"] = counts.astype(numpy.int64)
+    out["leaf_prior_mass"] = counts.astype(numpy.float64)
+
+# the checkpoint is no longer needed, unless this was an early finalisation
+if not args.finalise_at:
+    with contextlib.suppress(OSError):
+        os.remove(ckpt_path)
+
+logger.info(
+    "done: %i tiles at the finest level, %i points, %i levels",
+    len(reps[-1]),
+    int(counts.sum()),
+    nlev,
+)

@@ -23,6 +23,7 @@ import logging
 from .base import create_new_output_file, initial_dist_from_config
 from .dummy import DummySampler
 from .games import GameSampler
+from .games6 import GameSampler6
 from .multinest import MultinestSampler
 from .nautilus import NautilusSampler
 from .refine import RefineSampler
@@ -42,6 +43,7 @@ samplers = {
         SnowlineSampler,
         NautilusSampler,
         GameSampler,
+        GameSampler6,
     )
 }
 
