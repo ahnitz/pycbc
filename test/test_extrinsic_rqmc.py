@@ -337,6 +337,10 @@ class TestExtrinsicRQMC(unittest.TestCase):
             ev_rec[k] = rec[k]
         rb_exact.update(**ev_rec)
         self.assertLess(abs(rec["loglr"] - float(rb_exact.loglr)), 0.15)
+        self.assertFalse(rb.distance_marginalization)
+        self.assertIn("distance", rb.reconstruct_stats)
+        self.assertIn("distance", rb.current_stats)
+        self.assertTrue(20.0 <= float(rb.current_stats["distance"]) <= 3000.0)
         self.assertAlmostEqual(
             float(rb.current_stats["vess"]), rb._last_rqmc_cache.vess, places=6
         )

@@ -1921,7 +1921,13 @@ class DistMarg:
             if rqmc:
                 ps = ("tc", "ra", "dec", "polarization", "inclination")
                 names += [p for p in ps if p in {*self._rqmc_marg_params} - {*names}]
-        if "distance" in levels and self.distance_marginalization:
+        if "distance" in levels and (
+            self.distance_marginalization
+            or (
+                getattr(self, "marginalize_extrinsic_rqmc", False)
+                and "distance" in self._rqmc_marg_params
+            )
+        ):
             names.append("distance")
         if "phase" in levels and (self.marginalize_phase or rqmc):
             names.append("coa_phase")
