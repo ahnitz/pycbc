@@ -159,6 +159,11 @@ class DistMarg:
         monitor_vector_ess=False,
         marginalize_sky_analytic=False,
         marginalize_reconstruct=None,
+        marginalize_extrinsic_rqmc=False,
+        extrinsic_rqmc_samples=64,
+        extrinsic_rqmc_tc_nodes=10,
+        extrinsic_rqmc_defensive=0.06,
+        extrinsic_rqmc_seed=None,
         **kwargs,
     ):
         """
@@ -181,15 +186,9 @@ class DistMarg:
             This might be 'distance' or a parameter which can be converted
             to distance by a provided univariate transformation.
         marginalize_distance_interpolator: bool or str
-            Use a pre-calculated interpolating function for the distance
-            marginalized likelihood (``True``), or ``"composite_gl"`` /
-            ``False`` for zero-setup composite Gauss-Legendre quadrature.
+            Use interpolating grid (``True``) or GL (``False`` / ``"composite_gl"``).
         marginalize_distance_quadrature: bool or None
-            Explicitly enable (``True``) or disable (``False``) the
-            zero-setup composite Gauss-Legendre quadrature path when
-            ``marginalize_distance_interpolator`` is not ``True``. Defaults to
-            ``True`` whenever ``marginalize_distance_interpolator`` is
-            ``False`` or ``"composite_gl"``.
+            Force composite Gauss-Legendre distance quadrature path.
         marginalize_distance_snr_range: tuple of floats, (1, 50)
             The SNR range for the interpolating function to be defined in.
             If a sampler goes outside this range, the logl will be returned
@@ -234,7 +233,9 @@ class DistMarg:
 
         def pop_prior(param):
             variable_params.remove(param)
-            old_prior = kwargs["prior"]
+            old_prior = kwargs.get("prior")
+            if old_prior is None:
+                return None
 
             dists = [d for d in old_prior.distributions if param not in d.params]
             dprior = next(d for d in old_prior.distributions if param in d.params)
@@ -292,6 +293,22 @@ class DistMarg:
         self._sky_detectors = None
         self._sky_geom = None
         self._sky_slice = {}
+
+        self.marginalize_extrinsic_rqmc = str_to_bool(marginalize_extrinsic_rqmc)
+        seed_rq = None if extrinsic_rqmc_seed is None else int(extrinsic_rqmc_seed)
+        self.extrinsic_rqmc_opts = {
+            "n_rqmc": int(extrinsic_rqmc_samples), "n_tc": int(extrinsic_rqmc_tc_nodes),
+            "defensive_frac": float(extrinsic_rqmc_defensive), "seed": seed_rq,
+        }
+        self.marginalized_extrinsic_priors, self._rqmc_marg_params = {}, []
+        if self.marginalize_extrinsic_rqmc:
+            ext_ps = ["tc", "ra", "dec", "polarization", "inclination", "coa_phase"]
+            if not str_to_bool(marginalize_distance):
+                ext_ps.append("distance")
+            for p in ext_ps:
+                if p in variable_params:
+                    self._rqmc_marg_params.append(p)
+                    self.marginalized_extrinsic_priors[p] = pop_prior(p)
 
         for param in str_to_tuple(marginalize_vector_params, str):
             logger.info(
@@ -392,21 +409,17 @@ class DistMarg:
         self.distance_marginalization = dist_ref / dist_locs, dist_weights
         self.distance_interpolator = None
 
-        interp_mode = (
-            marginalize_distance_interpolator.strip().lower()
-            if isinstance(marginalize_distance_interpolator, str)
-            else None
-        )
-        if interp_mode in ("composite_gl", "gl", "quadrature"):
-            use_interpolator = False
-            use_quadrature = True
+        im = marginalize_distance_interpolator
+        im_s = im.strip().lower() if isinstance(im, str) else None
+        if im_s in ("composite_gl", "gl", "quadrature"):
+            use_interpolator, use_quadrature = False, True
         else:
-            use_interpolator = bool(str_to_bool(marginalize_distance_interpolator))
-            if marginalize_distance_quadrature is not None:
-                use_quadrature = bool(str_to_bool(marginalize_distance_quadrature))
-            else:
-                use_quadrature = not use_interpolator
-
+            use_interpolator = bool(str_to_bool(im))
+            use_quadrature = (
+                not use_interpolator
+                if marginalize_distance_quadrature is None
+                else bool(str_to_bool(marginalize_distance_quadrature))
+            )
         if use_interpolator:
             setup_args = {}
             if marginalize_distance_snr_range:
@@ -421,14 +434,10 @@ class DistMarg:
             self.distance_interpolator = i
         elif use_quadrature:
             logger.info("Using zero-setup composite Gauss-Legendre distance quadrature")
+            kq = {"dist_prior": self.dist_prior, "dist_locs": self.dist_locs}
+            kq |= {"dist_density": self.dist_density, "phase": self.marginalize_phase}
             self.distance_interpolator = make_distance_marg_quadrature(
-                dref=dist_ref,
-                dmin=float(dmin),
-                dmax=float(dmax),
-                dist_prior=self.dist_prior,
-                dist_locs=self.dist_locs,
-                dist_density=self.dist_density,
-                phase=self.marginalize_phase,
+                dref=dist_ref, dmin=float(dmin), dmax=float(dmax), **kq
             )
 
         kwargs["static_params"]["distance"] = dist_ref
@@ -770,6 +779,9 @@ class DistMarg:
             return
         w = numpy.exp(lw - lwmax)
         v = float(w.sum() ** 2.0 / numpy.vdot(w, w))
+        self._update_vess_stats(v)
+
+    def _update_vess_stats(self, v):
         self.vector_ess = v
         if numpy.isfinite(v):
             self.vess_n += 1
@@ -1894,24 +1906,34 @@ class DistMarg:
         """
         super().update(**params)
         self.marginalize_vector_weights = -numpy.log(self.vsamples)
+        self._last_rqmc_cache = None
 
     @property
     def reconstruct_stats(self):
         """The parameters being drawn inline, in the order the levels run."""
         levels = getattr(self, "reconstruct_inline", [])
         names = []
+        rqmc = getattr(self, "marginalize_extrinsic_rqmc", False)
         if "vector" in levels:
             names += list(self.marginalize_vector_params)
+            if rqmc:
+                ps = ("tc", "ra", "dec", "polarization", "inclination")
+                names += [
+                    p for p in ps if p in self._rqmc_marg_params and p not in names
+                ]
         if "distance" in levels and self.distance_marginalization:
             names.append("distance")
-        if "phase" in levels and self.marginalize_phase:
+        if "phase" in levels and (self.marginalize_phase or rqmc):
             names.append("coa_phase")
         return names
 
     @property
     def _extra_stats(self):
         """Adds whatever is being drawn inline to the model's own stats."""
-        return super()._extra_stats + self.reconstruct_stats
+        extra = super()._extra_stats + self.reconstruct_stats
+        if getattr(self, "marginalize_extrinsic_rqmc", False) and "vess" not in extra:
+            extra = [*extra, "vess"]
+        return extra
 
     def draw_inline(self, sh_total, hh_total, vector):
         """
@@ -1962,7 +1984,7 @@ class DistMarg:
         rec = {k: v[xl] for k, v in self.marginalize_vector_params.items()}
         return rec, loglr[xl], xl
 
-    def draw_distance(self, sh, mhh):
+    def draw_distance(self, sh, mhh, rng=None):
         """
         Draw a distance, given the inner products at the reference
         distance (`mhh` being minus one half of the second). Returns as
@@ -2011,14 +2033,14 @@ class DistMarg:
             * numpy.diff(edges)
         )
 
-        rng = numpy.random if self.marginalize_rng is None else self.marginalize_rng
+        rng = rng or self.marginalize_rng or numpy.random
         cdf = mass.cumsum()
         xl = int(numpy.searchsorted(cdf, rng.uniform() * cdf[-1]))
         xl = min(xl, len(locs) - 1)
         distance = edges[xl] + rng.uniform() * (edges[xl + 1] - edges[xl])
         return {"distance": distance}, float(numpy.interp(distance, locs, loglr)), xl
 
-    def draw_phase(self, sh, hh):
+    def draw_phase(self, sh, hh, rng=None):
         """
         Draw a coalescence phase, given the inner products before phase
         marginalization (`hh` being minus one half of it). Returns as
@@ -2031,7 +2053,7 @@ class DistMarg:
         needed. This uses the same dominant-mode assumption that phase
         marginalization itself does.
         """
-        rng = numpy.random if self.marginalize_rng is None else self.marginalize_rng
+        rng = rng or self.marginalize_rng or numpy.random
         # only twice the phase is determined, leaving two modes a half turn
         # apart, so pick between them
         angle = rng.vonmises(numpy.angle(sh), abs(sh))

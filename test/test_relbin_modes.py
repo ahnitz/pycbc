@@ -10,7 +10,7 @@ from scipy.special import logsumexp
 
 from pycbc.detector import Detector
 from pycbc.inference.models.marg_fast import marginalize_phase_distance_fft
-from pycbc.inference.models.relbin_modes import ModeRelBin
+from pycbc.inference.models.relbin import Relative
 from pycbc.psd import aLIGOZeroDetHighPower
 from pycbc.types import FrequencySeries
 from pycbc.waveform import get_fd_waveform, get_fd_waveform_sequence
@@ -426,6 +426,52 @@ class TestJModeGenerator(unittest.TestCase):
         self.assertLess(int(np.sum(keep)), len(jm_al.modes))
 
 
+def _make_mode_relative(
+    data_fs,
+    psd_fs,
+    fid_params,
+    approximant,
+    f_lower,
+    f_upper,
+    eps,
+    max_bin_df=8.0,
+    prune_modes=False,
+    tc_center=0.0,
+):
+    vparams = [
+        "mass1",
+        "mass2",
+        "tc",
+        "ra",
+        "dec",
+        "polarization",
+        "inclination",
+        "coa_phase",
+        "distance",
+    ]
+    return Relative(
+        vparams,
+        data_fs,
+        low_frequency_cutoff=dict.fromkeys(data_fs, f_lower),
+        high_frequency_cutoff=dict.fromkeys(data_fs, f_upper),
+        psds=psd_fs,
+        static_params={"approximant": approximant},
+        fiducial_params=fid_params,
+        epsilon=eps,
+        mode_decomposition=True,
+        max_bin_df=max_bin_df,
+        prune_modes=prune_modes,
+        tc_center=tc_center,
+        reference_distance=100.0,
+        marginalize_phase=False,
+    )
+
+
+def _eval_relbin_loglr(rb, params):
+    rb.update(**params)
+    return float(rb.loglr)
+
+
 class TestModeRelBin(unittest.TestCase):
     """Verify < 1e-3 nats logL accuracy, < 1 s setup, and 1-core speed."""
 
@@ -455,7 +501,7 @@ class TestModeRelBin(unittest.TestCase):
             tc=tc,
         )
         t0 = time.perf_counter()
-        rb = ModeRelBin(
+        rb = _make_mode_relative(
             data_fs,
             psd_fs,
             fid_params,
@@ -465,12 +511,11 @@ class TestModeRelBin(unittest.TestCase):
             eps=eps,
             max_bin_df=max_bin_df,
             prune_modes=prune_modes,
-            reference_distance=100.0,
         )
         setup_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(setup_ms, 1000.0, f"{label} setup={setup_ms:.1f}ms >= 1000ms")
 
-        ll_rb = rb.loglikelihood(eval_p)
+        ll_rb = _eval_relbin_loglr(rb, eval_p)
         err = abs(ll_rb - ll_exact)
         self.assertLess(err, tol_nats, f"{label} ll_err={err:.3e} >= {tol_nats}")
 
@@ -481,7 +526,7 @@ class TestModeRelBin(unittest.TestCase):
         n_rep = 50
         t1 = time.perf_counter()
         for _ in range(n_rep):
-            rb._extract_modes(rb.f_edges, eval_p, split_coprec=rb.split_coprec)
+            rb._extract_jmodes(rb.f_edges, eval_p)
         mg_ms = (time.perf_counter() - t1) * 1000.0 / n_rep
 
         t1 = time.perf_counter()
@@ -490,9 +535,9 @@ class TestModeRelBin(unittest.TestCase):
         tot_ms = (time.perf_counter() - t1) * 1000.0 / n_rep
         rb_ms = tot_ms - mg_ms
         print(
-            f"[ModeRelBin] {label}: bins={rb.n_bins}, active={rb.n_active_modes}, "
-            f"setup={setup_ms:.1f}ms, mg={mg_ms:.3f}ms, rb={rb_ms:.3f}ms, "
-            f"tot={tot_ms:.3f}ms, |err|={err:.3e} nats"
+            f"[Relative(mode_decomposition)] {label}: bins={rb.n_bins}, "
+            f"active={rb.n_active_modes}, setup={setup_ms:.1f}ms, mg={mg_ms:.3f}ms, "
+            f"rb={rb_ms:.3f}ms, tot={tot_ms:.3f}ms, |err|={err:.3e} nats"
         )
         return rb, eval_p
 
@@ -683,7 +728,7 @@ class TestModeRelBin(unittest.TestCase):
             30.0,
             tc=0.04,
         )
-        rb = ModeRelBin(
+        rb = _make_mode_relative(
             data_fs,
             psd_fs,
             fid_bbh,
@@ -692,7 +737,6 @@ class TestModeRelBin(unittest.TestCase):
             f_upper=1024.0,
             eps=0.08,
             max_bin_df=8.0,
-            reference_distance=100.0,
         )
         ra, dec, pol = eval_p["ra"], eval_p["dec"], eval_p["polarization"]
 
@@ -707,7 +751,7 @@ class TestModeRelBin(unittest.TestCase):
                 25.0,
                 tc=tc_test,
             )
-            rb_tc = ModeRelBin(
+            rb_tc = _make_mode_relative(
                 data_tc,
                 psd_tc,
                 fid_bbh,
@@ -716,9 +760,8 @@ class TestModeRelBin(unittest.TestCase):
                 f_upper=1024.0,
                 eps=0.08,
                 max_bin_df=8.0,
-                reference_distance=100.0,
             )
-            self.assertLess(abs(rb_tc.loglikelihood(eval_tc) - ll_ex_tc), 1e-3)
+            self.assertLess(abs(_eval_relbin_loglr(rb_tc, eval_tc) - ll_ex_tc), 1e-3)
 
         # Verify batched tc grid at center point
         tcs = np.array([-0.15, -0.05, 0.04, 0.09, 0.15])
@@ -762,7 +805,7 @@ class TestModeRelBin(unittest.TestCase):
             ll_phi[idx_p] = ll_pk + math.log(max(val, 1e-300))
         logl_bf = float(logsumexp(ll_phi) - math.log(n_phi))
         self.assertLess(abs(logl_marg - logl_bf), 1e-4)
-        self.assertLess(abs(rb.loglikelihood(eval_p) - ll_exact), 1e-3)
+        self.assertLess(abs(_eval_relbin_loglr(rb, eval_p) - ll_exact), 1e-3)
 
 
 if __name__ == "__main__":

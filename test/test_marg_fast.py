@@ -36,7 +36,6 @@ from pycbc.inference.models.marg_fast import (
     marginalize_distance_gl,
     marginalize_phase_distance_fft,
     marginalize_phase_fft,
-    phase_grid_from_16pt,
     phase_grid_from_harmonics,
 )
 from pycbc.inference.models.tools import DistMarg, marginalize_likelihood
@@ -220,7 +219,6 @@ class TestPhaseFFT(unittest.TestCase):
         rng = np.random.default_rng(17)
         n_ref = 16384
         phis = 2.0 * math.pi * np.arange(n_ref) / n_ref
-        phis16 = 2.0 * math.pi * np.arange(16) / 16
 
         for snr in (8.0, 15.0, 30.0, 60.0, 100.0):
             c_n = (rng.normal(size=(8, 5)) + 1j * rng.normal(size=(8, 5))) * (
@@ -232,20 +230,19 @@ class TestPhaseFFT(unittest.TestCase):
             q_pos[:, 0] = (snr * snr) * rng.uniform(0.9, 1.3, size=8)
             q_n = np.concatenate([np.conj(q_pos[:, 4:0:-1]), q_pos], axis=1)
 
-            # Also verify 16-pt refinement matches direct harmonic expansion
-            sh16 = np.real(
-                sum(c_n[:, n : n + 1] * np.exp(-1j * n * phis16) for n in range(5))
+            sh_g1, hh_g1, n_phi = phase_grid_from_harmonics(c_n, q_n)
+            phis_g = 2.0 * math.pi * np.arange(n_phi) / n_phi
+            sh_dir = np.real(
+                sum(c_n[:, n : n + 1] * np.exp(-1j * n * phis_g) for n in range(5))
             )
-            hh16 = np.real(
+            hh_dir = np.real(
                 sum(
-                    q_n[:, k : k + 1] * np.exp(-1j * n * phis16)
+                    q_n[:, k : k + 1] * np.exp(-1j * n * phis_g)
                     for k, n in enumerate(range(-4, 5))
                 )
             )
-            sh_g1, hh_g1, n_phi = phase_grid_from_harmonics(c_n, q_n)
-            sh_g2, hh_g2, _ = phase_grid_from_16pt(sh16, hh16, n_phi=n_phi)
-            self.assertLess(float(np.max(np.abs(sh_g1 - sh_g2))), 1e-11)
-            self.assertLess(float(np.max(np.abs(hh_g1 - hh_g2))), 1e-10)
+            self.assertLess(float(np.max(np.abs(sh_g1 - sh_dir))), 1e-11)
+            self.assertLess(float(np.max(np.abs(hh_g1 - hh_dir))), 1e-10)
 
             got = marginalize_phase_fft(c_n, q_n, distance=1.0, dref=1.0)
             for idx in range(8):
