@@ -806,6 +806,36 @@ class TestModeRelBin(unittest.TestCase):
         self.assertLess(abs(logl_marg - logl_bf), 1e-4)
         self.assertLess(abs(_eval_relbin_loglr(rb, eval_p) - ll_exact), 1e-3)
 
+        # Verify evaluate_harmonics* raises RuntimeError when mode_decomposition=False
+        rb_plain = Relative(
+            [
+                "mass1",
+                "mass2",
+                "spin1x",
+                "spin1z",
+                "spin2z",
+                "tc",
+                "ra",
+                "dec",
+                "polarization",
+                "inclination",
+                "coa_phase",
+                "distance",
+            ],
+            data_fs,
+            low_frequency_cutoff=dict.fromkeys(data_fs, 20.0),
+            high_frequency_cutoff=dict.fromkeys(data_fs, 1024.0),
+            psds=psd_fs,
+            static_params={"approximant": "IMRPhenomXPHM"},
+            fiducial_params=dict(eval_p, **fid_bbh),
+            epsilon=0.08,
+            mode_decomposition=False,
+        )
+        with self.assertRaises(RuntimeError):
+            rb_plain.evaluate_harmonics(eval_p, ra, dec, pol, 0.04)
+        with self.assertRaises(RuntimeError):
+            rb_plain.evaluate_harmonics_tc_grid(eval_p, ra, dec, pol, tcs)
+
 
 if __name__ == "__main__":
     unittest.main()
