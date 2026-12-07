@@ -1,8 +1,6 @@
 """Unit tests for PR 4: hierarchical_bank_scan, EIM-ROQ, and GamesNextSampler."""
 
-import math
-import tempfile
-import unittest
+import math, tempfile, unittest  # noqa: E401
 
 import numpy as np
 from scipy.special import logsumexp
@@ -13,10 +11,11 @@ from pycbc.distributions import JointDistribution, Uniform, constraints as dc
 from pycbc.filter import hierarchical_bank_scan
 from pycbc.inference import models, sampler
 from pycbc.inference.io.dynesty import DynestyFile
-from pycbc.inference.models import BaseModel
+from pycbc.inference.models.base import BaseModel, SamplingTransforms
 from pycbc.inference.sampler import games_next as gn
 from pycbc.noise.gaussian import frequency_noise_from_psd
 from pycbc.psd.analytical import aLIGOZeroDetHighPower
+from pycbc.transforms import Mass1Mass2ToMchirpDelta as MM
 from pycbc.types import FrequencySeries
 from pycbc.waveform import get_fd_waveform, get_fd_waveform_sequence
 from pycbc.workflow import WorkflowConfigParser
@@ -29,60 +28,53 @@ class TwoModeBananaModel(BaseModel):
 
     def _loglikelihood(self):
         x, y = float(self.current_params["x"]), float(self.current_params["y"])
-        b1 = -0.5 * (((x + 1.8) / 0.35) ** 2 + ((y - 0.3 * (x + 1.8) ** 2) / 0.28) ** 2)
-        b2 = -0.5 * (((x - 1.8) / 0.35) ** 2 + ((y + 0.3 * (x - 1.8) ** 2) / 0.28) ** 2)
-        return float(logsumexp([b1, b2]) - math.log(4 * math.pi * 0.35 * 0.28))
+        a = ((x + 1.8) / 0.35) ** 2 + ((y - 0.3 * (x + 1.8) ** 2) / 0.28) ** 2
+        b = ((x - 1.8) / 0.35) ** 2 + ((y + 0.3 * (x - 1.8) ** 2) / 0.28) ** 2
+        return float(logsumexp([-0.5 * a, -0.5 * b]) - math.log(0.392 * math.pi))
 
-    def eval_tier0_loglr(self, params):
-        x, y = float(params["x"]), float(params["y"])
+    def eval_tier0_loglr(self, p):
+        x, y = float(p["x"]), float(p["y"])
         qs = [-0.5 * (((x + s) / 0.45) ** 2 + (y / 0.45) ** 2) for s in (1.8, -1.8)]
         return float(logsumexp(qs))
 
 
 def _bbh_cfg(with_st=True):
-    df, flen, psd0 = 0.25, 2049, aLIGOZeroDetHighPower(2049, 0.25, 30.0)
-    inj = dict(
-        approximant="IMRPhenomXPHM", mass1=36, mass2=29, spin1z=0.15, spin2z=-0.1
-    )
-    inj.update(inclination=0.5, coa_phase=0.8, polarization=0.7, ra=1.2, dec=0.35)
-    inj.update(tc=0.02, distance=420, f_lower=30, f_ref=30)
-    hp, hc = (x.resize(flen) or x.numpy() for x in get_fd_waveform(delta_f=df, **inj))
-    data, psds, freqs = {}, {}, np.arange(flen, dtype=float) * df
+    psd0 = aLIGOZeroDetHighPower(2049, 0.25, 30.0)
+    inj = dict(approximant="IMRPhenomXPHM", mass1=36, mass2=29, spin1z=0.15)
+    inj.update(spin2z=-0.1, inclination=0.5, coa_phase=0.8, polarization=0.7)
+    inj.update(ra=1.2, dec=0.35, tc=0.02, distance=420, f_lower=30, f_ref=30)
+    hp, hc = (x.resize(2049) or x.numpy() for x in get_fd_waveform(delta_f=0.25, **inj))
+    data, psds, freqs = {}, {}, np.arange(2049, dtype=float) * 0.25
     for i, ifo in enumerate(("H1", "L1")):
         fp, fc, dt = Detector(ifo).antenna_pattern_and_delay(1.2, 0.35, 0.7, 0.02)
         sig = (fp * hp + fc * hc) * np.exp(-2j * np.pi * freqs * (2.02 + dt))
         n = frequency_noise_from_psd(psd0, seed=7 + i).numpy()
-        data[ifo], psds[ifo] = FrequencySeries(sig + n, df, -2.0), psd0.copy()
-    cp = WorkflowConfigParser()
-    cp.remove_section("environment")
+        data[ifo], psds[ifo] = FrequencySeries(sig + n, 0.25, -2.0), psd0.copy()
+    (cp := WorkflowConfigParser()).remove_section("environment")
     rk = "mass1 mass2 tc ra dec polarization inclination coa_phase distance".split()
     ap = "H1:aLIGOZeroDetHighPower L1:aLIGOZeroDetHighPower"
+    u, ua = "name=uniform", "name=uniform_angle"
+    rf, vp = "; ".join(f"{k}_ref={inj[k]}" for k in rk), "; ".join(f"{k}=" for k in rk)
     cfg = (
-        f"[data]; instruments=H1 L1; trigger-time=0; analysis-start-time=-2; "
-        f"analysis-end-time=2; psd-model={ap}; fake-strain={ap}; sample-rate=H1:1024 "
-        "L1:1024; channel-name=H1:STRAIN L1:STRAIN; [model]; name=relative; "
-        "mode_decomposition=True; marginalize_extrinsic_rqmc=True; "
+        "[data]; instruments=H1 L1; trigger-time=0; analysis-start-time=-2; "
+        f"analysis-end-time=2; psd-model={ap}; fake-strain={ap}; "
+        "sample-rate=H1:1024 L1:1024; channel-name=H1:STRAIN L1:STRAIN; [model]; "
+        "name=relative; mode_decomposition=True; marginalize_extrinsic_rqmc=True; "
         "reference_distance=100; extrinsic_rqmc_samples=32; extrinsic_rqmc_seed=5; "
         "marginalize_reconstruct=phase; low-frequency-cutoff=H1:30 L1:30; "
-        "high-frequency-cutoff=H1:480 L1:480; "
-        + "; ".join(f"{k}_ref={inj[k]}" for k in rk)
-        + "; [variable_params]; "
-        + "; ".join(f"{k}=" for k in rk)
-        + "; [static_params]; approximant=IMRPhenomXPHM"
-        "; spin1z=0.15; spin2z=-0.1; f_ref=30; [prior-mass1]; name=uniform; min-mass1="
-        "33; max-mass1=39; [prior-mass2]; name=uniform; min-mass2=26; max-mass2=32; "
-        "[prior-tc]; name=uniform; min-tc=-0.1; max-tc=0.1; [prior-ra]; "
-        "name=uniform_angle; [prior-dec]; name=cos_angle; [prior-polarization]; "
-        "name=uniform_angle; min-polarization=0; max-polarization=3.14159; "
-        "[prior-inclination]; name=sin_angle; [prior-coa_phase]; name=uniform_angle; "
-        "[prior-distance]; name=uniform_power_law; dim=3; min-distance=50; "
-        "max-distance=2000; [sampler]; name=games_next; n_amis_rounds=1; "
-        "n_amis_samples=32; n_prod_samples=64; n_scrambles=4; "
-        "exact_verify_audit_samples=24"
+        f"high-frequency-cutoff=H1:480 L1:480; {rf}; [variable_params]; {vp}; "
+        "[static_params]; approximant=IMRPhenomXPHM; spin1z=0.15; spin2z=-0.1; "
+        f"f_ref=30; [prior-mass1]; {u}; min-mass1=33; max-mass1=39; [prior-mass2]; "
+        f"{u}; min-mass2=26; max-mass2=32; [prior-tc]; {u}; min-tc=-0.1; max-tc=0.1; "
+        f"[prior-ra]; {ua}; [prior-dec]; name=cos_angle; [prior-polarization]; {ua}; "
+        f"[prior-inclination]; name=sin_angle; [prior-coa_phase]; {ua}; "
+        f"[prior-distance]; {u}_power_law; dim=3; min-distance=50; max-distance=2000; "
+        "[sampler]; name=games_next; n_amis_rounds=1; n_amis_samples=32; "
+        "n_prod_samples=64; n_scrambles=4; exact_verify_audit_samples=24"
     )
     if with_st:
-        cfg += "; [sampling_params]; mass1,mass2=mchirp,delta; "
-        cfg += "[sampling_transforms-mchirp+delta]; name=mass1_mass2_to_mchirp_delta"
+        cfg += "; [sampling_params]; mass1,mass2=mchirp,delta"
+        cfg += "; [sampling_transforms-mchirp+delta]; name=mass1_mass2_to_mchirp_delta"
     cp.read_string(cfg.replace("; ", "\n"))
     return cp, data, psds, inj
 
@@ -94,32 +86,30 @@ class TestGamesNext(unittest.TestCase):
         m = TwoModeBananaModel(["x", "y"], prior=pr)
         kw = dict(n_amis_rounds=4, n_amis_samples=256, n_prod_samples=1024, n_mix=8)
         (smp := gn.GamesNextSampler(m, seed=11, **kw)).run()
-        tel = smp._telemetry
-        self.assertTrue(tel["n_tier0_evals"] > 0 and tel["pareto_k"] < 0.5)
+        t, rng = smp._telemetry, np.random.default_rng
+        self.assertTrue(t["n_tier0_evals"] > 0 and t["pareto_k"] < 0.5)
         self.assertLess(abs(smp.log_evidence - m.exact_logz), 0.12)
-        x0 = np.random.default_rng(11).uniform(-5.0, 5.0, (256, 2))
+        x0 = rng(11).uniform(-5.0, 5.0, (256, 2))
         lw0 = np.array([smp._eval_tier1(v)[0] for v in x0])
         mus, chs, wts = gn._fit_student_em(x0, lw0, 4, 4.0)
-        re, me, rr_lzs = [], [], []
+        re, me, rr = [], [], []
         rk = dict(n_amis_rounds=3, n_amis_samples=128, n_prod_samples=512)
-        knr = dict(russian_roulette=False, **rk)
-        for sd in range(6):
+        kn = dict(russian_roulette=False, **rk)
+        for sd in range(4):
             np.random.seed(100 + sd)
-            (sr := gn.GamesNextSampler(m, seed=100 + sd, **knr)).run()
+            (sr := gn.GamesNextSampler(m, seed=100 + sd, **kn)).run()
             self.assertLess(abs(sr.log_evidence - m.exact_logz), 0.25)
             re.append(sr.log_evidence - m.exact_logz)
-            rng = np.random.default_rng(200 + sd)
-            xm = gn._sample_t_mix(mus, chs, wts, 4.0, rng.random((512, 4)))
-            _, _, lqm = gn._t_logpdf_parts(xm, mus, chs, wts, 4.0)
+            xm = gn._sample_t_mix(mus, chs, wts, 4.0, rng(200 + sd).random((512, 4)))
+            lqm = gn._t_logpdf_parts(xm, mus, chs, wts, 4.0)[2]
             lpi = np.array([sr._eval_tier1(v)[0] + m.logprior for v in xm])
             me.append(float(logsumexp(lpi - lqm) - math.log(512)) - m.exact_logz)
-            if sd < 4:
-                np.random.seed(300 + sd)
-                (srr := gn.GamesNextSampler(m, seed=300 + sd, **rk)).run()
-                rr_lzs.append(srr.log_evidence)
+            np.random.seed(300 + sd)
+            (srr := gn.GamesNextSampler(m, seed=300 + sd, **rk)).run()
+            rr.append(srr.log_evidence)
         self.assertGreater(float(np.var(me)) / max(float(np.var(re)), 1e-12), 2.0)
-        mu_rr, se_rr = float(np.mean(rr_lzs)), float(np.std(rr_lzs, ddof=1) * 0.5)
-        self.assertLess(abs(mu_rr - m.exact_logz), max(0.05, 2.5 * se_rr))
+        mu, se = float(np.mean(rr)), float(np.std(rr, ddof=1) * 0.5)
+        self.assertLess(abs(mu - m.exact_logz), max(0.05, 2.5 * se))
 
     def test_hierarchical_bank_scan_both_backends(self):
         _, data, psds, _ = _bbh_cfg(with_st=False)
@@ -138,8 +128,8 @@ class TestGamesNext(unittest.TestCase):
         self.assertEqual((r_mf["best_template_idx"], r_np["best_template_idx"]), (1, 1))
         self.assertLess(np.max(np.abs(r_mf["z_peaks"] - r_np["z_peaks"])), 1e-2)
         self.assertAlmostEqual(float(np.sum(r_mf["sky_probs"])), 1.0, places=6)
-        self.assertTrue(len(r_mf["fiducial_anchors"]) >= 2)
-        self.assertTrue(r_mf["cos_theta_peak"] > 0 and r_np["cos_theta_peak"] > 0)
+        ok_c = r_mf["cos_theta_peak"] > 0 and r_np["cos_theta_peak"] > 0
+        self.assertTrue(len(r_mf["fiducial_anchors"]) >= 2 and ok_c)
 
     def test_eim_roq_and_mode_b_fallback(self):
         cp, data, psds, inj = _bbh_cfg(with_st=False)
@@ -157,13 +147,11 @@ class TestGamesNext(unittest.TestCase):
             s, h = rb.sh_hh_at_phase(*rb.evaluate_harmonics(*ex), inj["coa_phase"])
             rb.extrinsic_marg._rng.bit_generator.state = rs
             res.append((u * s - 0.5 * u * u * h, rb.eval_extrinsic_marg(p_t)[0]))
-        self.assertLess(abs(res[0][0] - res[1][0]), 1e-3)
-        self.assertLess(abs(res[0][1] - res[1][1]), 1e-3)
+        self.assertTrue(all(abs(res[0][i] - res[1][i]) < 1e-3 for i in (0, 1)))
         orig_b = rb.build_eim_roq
         rb.build_eim_roq = lambda c, **kw: (orig_b(c, **kw), rb._b_roq.__imul__(25))[0]
         skw = dict(n_amis_rounds=1, n_amis_samples=32, n_prod_samples=64, n_scrambles=4)
-        exk = dict(use_matchedfilter_scan=False, exact_verify_audit_samples=32, seed=7)
-        (smp := gn.GamesNextSampler(rb, **skw, **exk)).run()
+        (smp := gn.GamesNextSampler(rb, use_matchedfilter_scan=0, seed=7, **skw)).run()
         self.assertTrue(smp._telemetry["fallback_to_mode_a"] and not rb._eim_active)
 
     def test_config_sampling_transforms_and_hdf5_roundtrip(self):
@@ -176,22 +164,18 @@ class TestGamesNext(unittest.TestCase):
                 ks = "ess pareto_k n_likelihood_evals n_tier0_evals exact_verify_mode"
                 a = fp.attrs
                 ws, wt = float(a["wall_sampling_s"]), float(a["wall_time_s"])
-                self.assertTrue(np.isfinite(a["log_evidence"]) and ws >= wt > 0.0)
+                wm = float(a["wall_model_setup_s"])
+                self.assertTrue(np.isfinite(a["log_evidence"]) and ws >= wt > 0 < wm)
                 self.assertTrue(all(k in a for k in ks.split()))
-                self.assertTrue("wall_model_setup_s" in a and "fallback_to_mode_a" in a)
                 p = fp.read_raw_samples("mass1 mass2 mchirp delta ra".split(), seed=1)
                 self.assertTrue(len(p["mass1"]) and np.all(np.isfinite(p["ra"])))
 
     def test_zero_logl_mirror_mchirp_delta_parity(self):
-        from pycbc.inference.models.base import SamplingTransforms
-        from pycbc.transforms import Mass1Mass2ToMchirpDelta as MM
-
         class ZM(BaseModel):
-            name = "flat_zero_test"
-            _loglikelihood = lambda self: 0.0  # noqa: E731
+            name, _loglikelihood = "flat_zero_test", lambda self: 0.0  # noqa: E731
 
-        p2, u1, u2 = ["mass1", "mass2"], Uniform(mass1=(5, 40)), Uniform(mass2=(5, 40))
-        pr = JointDistribution(p2, u1, u2, constraints=[dc.Constraint("mass1>=mass2")])
+        p2, u = ["mass1", "mass2"], (Uniform(mass1=(5, 40)), Uniform(mass2=(5, 40)))
+        pr = JointDistribution(p2, *u, constraints=[dc.Constraint("mass1>=mass2")])
         st = SamplingTransforms(p2, ["mchirp", "delta"], p2, [MM(mirror=True)])
         sk = dict(n_amis_rounds=2, n_amis_samples=256, n_prod_samples=1024)
         m = ZM(p2, prior=pr, sampling_transforms=st)

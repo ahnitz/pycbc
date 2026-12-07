@@ -1034,26 +1034,19 @@ class Relative(DistMarg, BaseGaussianNoise):
                 cgr.append((c, np.r_[sp or slice(0), sn or slice(0)]))
         self._c_psl, self._c_nsl, self._c_groups = tuple(psl), tuple(nsl), tuple(cgr)
         am, pm, nm = self.active_modes, self._pos_modes, self._neg_modes
-        self._k_dom = (
-            pm.index((2, 2)) if (2, 2) in pm else int(np.argmax(p_pos[self._pos_idx]))
-        )
+        p0, qt = p_pos[self._pos_idx], lambda a, b: ((a, b), (a, -b))
+        self._k_dom = pm.index((2, 2)) if (2, 2) in pm else int(np.argmax(p0))
         self._k_dom_n = (np_s + nm.index((2, 2))) if (2, 2) in nm else None
-        self._ylm_terms = {
-            q: _ylm_m2_terms(*q) for a, b in am for q in ((a, b), (a, -b))
-        }
+        self._ylm_terms = {q: _ylm_m2_terms(*q) for a, b in am for q in qt(a, b)}
         self._rows_p = ctg([em + 4 for _, em in pm], np.int64)
         self._rows_n = self._rows_p if al else ctg([-em + 4 for _, em in nm], np.int64)
         self._max_q_m = 8 if (not al and any(el == 4 for el, _ in am)) else 4
-        ppk, pnk = p_pos[self._pos_idx], p_neg[self._neg_idx]
-        self._pk_idx = pk = np.argsort(ppk if (al or not nn_s) else np.r_[ppk, pnk])[
-            -min(8, np_s + nn_s) :
-        ]
+        ppk, pnk, nc = p0, p_neg[self._neg_idx], self.n_carriers
+        pk_all = np.argsort(ppk if (al or not nn_s) else np.r_[ppk, pnk])
+        self._pk_idx = pk = pk_all[-min(8, np_s + nn_s) :]
         pkc = self.stream_carrier[pk]
-        self._pk_groups = tuple(
-            (c, m, pk[m])
-            for c in range(self.n_carriers)
-            if len(m := np.where(pkc == c)[0])
-        )
+        gs = ((c, np.where(pkc == c)[0]) for c in range(nc))
+        self._pk_groups = tuple((c, m, pk[m]) for c, m in gs if len(m))
         me = self.marginalized_extrinsic_priors
         tc_p = me.get("tc")
         tc_b = tuple(map(float, tc_p.bounds["tc"])) if hasattr(tc_p, "bounds") else None
@@ -1085,12 +1078,26 @@ class Relative(DistMarg, BaseGaussianNoise):
         wab_all = summary_time_grid_c(*sa, self.t_rel_min, self.dt_g, self.n_t)
         for di, i in enumerate(self.ifos):
             self._w_ab[i] = wab_all[di * nc : (di + 1) * nc]
+        cd, n_e = int(self.stream_carrier[self._k_dom]), len(self.f_edges)
+        t0_i = np.unique(np.linspace(0, n_e - 1, min(48, n_e), dtype=int))
+        self._t0_idx, self._f_t0 = t0_i, ctg(self.f_edges[t0_i], np.float64)
+        self._inv_c_t0 = ctg(self.inv_carriers_edges[cd, t0_i], np.complex128)
+        mid = 0.5 * (t0_i[:-1] + t0_i[1:]) if len(t0_i) > 1 else np.empty(0)
+        pe = np.eye(len(t0_i), dtype=complex)[np.searchsorted(mid, np.arange(n_e))]
+        bb = np.searchsorted(mid, np.arange(self.n_bins) + 0.5)
+        self._w_t0 = ctg(np.stack([self._w_ab[i][cd] @ pe for i in self.ifos], 0))
+        b0d = np.maximum(b0[:, cd, cd].real, 0)
+        self._b_t0 = ctg(np.stack([np.bincount(bb, r, len(t0_i)) for r in b0d], 0))
+        tlo, thi = tc_b[0] - 0.04 - max(self.data_epochs.values()), tc_b[1] + 0.04
+        thi -= min(self.data_epochs.values())
+        glo = max(0, math.floor((tlo - self.t_rel_min) / self.dt_g))
+        ghi = min(self.n_t - 1, math.ceil((thi - self.t_rel_min) / self.dt_g))
+        self._t0_sl = slice(glo, ghi + 1, max(1, int(round(0.0005 / self.dt_g))))
         if self.marginalize_extrinsic_rqmc:
             from .extrinsic_rqmc import JointExtrinsicMarginalizer as JointMarg
 
-            kw_rq = dict(
-                self.extrinsic_rqmc_opts, marginalize_phase=self.marginalize_phase
-            )
+            mp = self.marginalize_phase
+            kw_rq = dict(self.extrinsic_rqmc_opts, marginalize_phase=mp)
             for k in ("dist_bounds", "dist_locs", "dist_density"):
                 if (v := getattr(self, k, None)) is not None:
                     kw_rq["d_bounds" if k == "dist_bounds" else k] = v
@@ -1112,7 +1119,7 @@ class Relative(DistMarg, BaseGaussianNoise):
         self._eim_idx = self._f_eim = self._inv_carriers_eim = None
         self._w_roq = self._w_pk = self._b_roq = self._eim_cal_bounds = None
 
-    def build_eim_roq(self, calibration_params, max_rank=36, ridge_rel=1e-12, tol=1e-4):
+    def build_eim_roq(self, calibration_params, max_rank=48, ridge_rel=1e-12, tol=1e-5):
         """Calibrate event-local mode-space EIM-ROQ from intrinsic snapshots."""
         np, ctg = numpy, numpy.ascontiguousarray
         if not self.mode_decomposition or not calibration_params:
@@ -1132,7 +1139,8 @@ class Relative(DistMarg, BaseGaussianNoise):
         wf = np.sqrt(np.maximum(w_c.sum(0), 1e-6 * w_c.max()))
         _, sv, vh = np.linalg.svd(snaps.reshape(-1, n_e) * wf[None], False)
         rt = int(np.sum(sv >= float(tol) * max(float(sv[0]), 1e-30)))
-        rank = min(int(max_rank), n_e, len(sv), max(min(12, n_e, len(sv)), rt))
+        cap = max(12, snaps.shape[0] * snaps.shape[1] - 4)
+        rank = min(int(max_rank), n_e, len(sv), cap, max(min(12, n_e, len(sv)), rt))
         idx = ctg(np.sort(scipy_qr(vh[:rank], pivoting=True)[2][:rank]), np.int64)
         self._eim_idx, self._f_eim = idx, ctg(self.f_edges[idx], np.float64)
         self._inv_carriers_eim = ctg(self.inv_carriers_edges[:, idx], np.complex128)
@@ -1167,9 +1175,9 @@ class Relative(DistMarg, BaseGaussianNoise):
                 b_roq[:, c1, c2] = blk
                 if c1 != c2:
                     b_roq[:, c2, c1] = blk.conj().swapaxes(-1, -2)
-        cb, num = {}, (int, float, np.number)
+        cb = {}
         for k, v0 in calibration_params[0].items():
-            if isinstance(v0, num) and not isinstance(v0, bool):
+            if isinstance(v0, (int, float, np.number)) and not isinstance(v0, bool):
                 vs = [float(p[k]) for p in calibration_params if k in p]
                 lo, hi = min(vs), max(vs)
                 pad = 0.25 * (hi - lo) + 1e-6 * max(1.0, 0.5 * (abs(lo) + abs(hi)))
@@ -1189,7 +1197,7 @@ class Relative(DistMarg, BaseGaussianNoise):
             self._eim_active = was
 
     def eval_tier0_loglr(self, params, n_pts=40):
-        """Fast ~40-pt (2, 2) screening loglr reusing _w_ab & _b0_all for RR."""
+        """Fast <=48-pt (2, 2) screening loglr reusing _w_t0 & _b_t0 for RR."""
         if not self.mode_decomposition:
             prev = self._current_params
             self._current_params = {**self.static_params, **params}
@@ -1197,29 +1205,16 @@ class Relative(DistMarg, BaseGaussianNoise):
                 return float(self._loglr())
             finally:
                 self._current_params = prev
-        np, st = numpy, self.prepare_intrinsic(params, compute_m=False)
-        eim, kd, kn = st.r0 is None, self._k_dom, self._k_dom_n
-        cd, ep = int(self.stream_carrier[kd]), self.data_epochs
-        me = getattr(self, "extrinsic_marg", None)
-        tlo = (me.tc_min if me else -0.15) - 0.04 - max(ep.values())
-        thi = (me.tc_max if me else 0.15) + 0.04 - min(ep.values())
-        glo = max(0, math.floor((tlo - self.t_rel_min) / self.dt_g))
-        ghi = min(self.n_t - 1, math.ceil((thi - self.t_rel_min) / self.dt_g))
-        n_s = (ghi - glo + 1) // max(int(n_pts), 8)
-        sl = slice(glo, ghi + 1, max(1, min(int(round(0.001 / self.dt_g)), n_s)))
-        ks = (kd,) if kn is None else (kd, kn)
-        wt, rho2 = 1.0 if st.is_aligned_single_stream else 0.5, 0.0
-        for di, ifo in enumerate(self.ifos):
-            wp = (self._w_pk[ifo] if eim else self._w_ab[ifo])[cd][sl]
-            br = self._b_roq[di, cd, cd] if eim else self._b0_all[di, cd, cd]
-            for k in ks:
-                r = st.r_edges[k]
-                v = r if eim else st.r0[k]
-                dk = np.real(v.conj() @ (br @ v) if eim else np.sum(v * v.conj() * br))
-                dk_v = float(dk)
-                rv = r if eim else r.astype(np.complex64)
-                num = float(np.max(np.abs(wp @ rv) ** 2))
-                rho2 += num / (dk_v if dk_v > 1e-30 else 1e-30) * wt
+        np, jm = numpy, self._extract_jmodes(self._f_t0, params)
+        kd, kn, inv_c = self._k_dom, self._k_dom_n, self._inv_c_t0
+        st0 = [jm.h_pos[self._pos_idx[kd]] * inv_c]
+        if kn is not None and not self.is_aligned_single_stream:
+            st0.append(jm.h_neg_conj[self._neg_idx[kn - self.n_pos_streams]] * inv_c)
+        r_mat = np.stack(st0, 1)
+        z2 = np.max(np.abs(self._w_t0[:, self._t0_sl] @ r_mat) ** 2, axis=1)
+        dk = np.sum((np.abs(r_mat) ** 2)[None] * self._b_t0[..., None], axis=1)
+        dks = np.where(np.isfinite(dk) & (dk > 1e-30), dk, 1e-30)
+        rho2 = (1.0 if self.is_aligned_single_stream else 0.5) * float(np.sum(z2 / dks))
         return float(0.5 * rho2 - 4.0 * math.log(max(math.sqrt(max(rho2, 0.0)), 1.0)))
 
     def _ensure_m_stack(self, state):
@@ -1227,10 +1222,9 @@ class Relative(DistMarg, BaseGaussianNoise):
             np, is_eim = numpy, state.r0 is None
             k_s = state.r_edges.shape[0]
             m = np.empty((len(self.ifos), k_s, k_s), np.complex128)
-            re, r0, r1 = state.r_edges, state.r0, state.r1
+            re, r0, r1, cg = state.r_edges, state.r0, state.r1, self._c_groups
             grp = [
-                (c, re[s], None, s) if is_eim else (c, r0[s], r1[s], s)
-                for c, s in self._c_groups
+                (c, re[s], None, s) if is_eim else (c, r0[s], r1[s], s) for c, s in cg
             ]
             b0, b1, b2 = self._b0_all, self._b1_all, self._b2_all
             for i, (c1, ga, g1a, sa) in enumerate(grp):

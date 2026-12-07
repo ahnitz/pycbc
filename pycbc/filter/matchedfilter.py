@@ -2480,8 +2480,8 @@ def hierarchical_bank_scan(
     n_t, dt = 2 * (n_f - 1), 1.0 / (2 * (n_f - 1) * df)
     tp, arr = templates if isinstance(templates, tuple) else (None, templates)
     arr = np.asarray(arr, complex)
-    h_mat = np.zeros((arr.shape[0], n_f), complex)
-    h_mat[:, : min(n_f, arr.shape[1])] = arr[:, : min(n_f, arr.shape[1])]
+    h_mat, mf = np.zeros((arr.shape[0], n_f), complex), min(n_f, arr.shape[1])
+    h_mat[:, :mf] = arr[:, :mf]
     n_ifo, n_tmpl = len(ifos), h_mat.shape[0]
     tc_lo, tc_hi = float(tc_bounds[0]), float(tc_bounds[1])
     t0_w = tc_lo - 0.05
@@ -2507,11 +2507,9 @@ def hierarchical_bank_scan(
     hsc = np.maximum(np.max(np.abs(hu), 1), 1e-300)
     ds, hs = np.zeros((n_ifo, n_t), np.complex64), np.zeros((n_tmpl, n_t), np.complex64)
     ds[:, :n_f], hs[:, :n_f] = d_w / dsc, hu / hsc[:, None]
-    try:
-        mf_mod = __import__("matchedfilter") if use_matchedfilter else None
-    except ImportError:
-        mf_mod = None
-    if mf_mod is not None and 64 <= n_t <= 1048576 and (n_t & (n_t - 1)) == 0:
+    if use_matchedfilter and 64 <= n_t <= 1048576 and (n_t & (n_t - 1)) == 0:
+        import matchedfilter as mf_mod
+
         flt = mf_mod.MatchedFilter(n_t, ndata=n_ifo, ntemplates=n_tmpl)
         flt.set_data(ds)
         flt.set_templates(hs)
