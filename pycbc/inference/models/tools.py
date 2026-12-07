@@ -233,6 +233,9 @@ class DistMarg:
 
         def pop_prior(param):
             variable_params.remove(param)
+            st = kwargs.get("sampling_transforms")
+            if st is not None and param in st.sampling_params:
+                st.sampling_params.remove(param)
             old_prior = kwargs.get("prior")
             if old_prior is None:
                 return None
