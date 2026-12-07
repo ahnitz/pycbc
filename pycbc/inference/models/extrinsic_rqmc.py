@@ -426,7 +426,7 @@ class JointExtrinsicMarginalizer:
             d1 = float(0.5 * (ell[ic + 1] - ell[ic - 1]))
             mu = float(np.sum(w15 * _CTH_15))
             sig = max(0.04, 1.45 * math.sqrt(float(np.sum(w15 * (_CTH_15 - mu) ** 2))))
-            if 0 < ipk < 14 and d2 < -1e-6:
+            if d2 < -1e-6:
                 mu = float(np.clip(_CTH_15[ic] - (d1 / d2) * dc, -0.995, 0.995))
                 sig = min(0.65, max(0.035, 1.35 / math.sqrt(-d2 / (dc * dc))))
             sw = min(0.65, max(0.20, 3.0 * sig))
