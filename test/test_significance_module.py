@@ -382,6 +382,17 @@ class CombineFarsTest(unittest.TestCase):
         expected = np.array([1e-8, 2e-8 + 3e-8, 2e-7, 3e-7])
         np.testing.assert_allclose(combined, expected, rtol=1e-12, atol=0.0)
 
+    def test_select_loudest_ifar_index_tiebreaks_on_stat(self):
+        ifar_vals = np.array([10000.0, 50.0, 10000.0, 10000.0])
+        stat_vals = np.array([24.8, 30.0, 60.5, 48.2])
+        self.assertEqual(
+            significance.select_loudest_ifar_index(ifar_vals, stat_values=stat_vals),
+            2,
+        )
+        self.assertEqual(significance.select_loudest_ifar_index(ifar_vals), 0)
+        with self.assertRaises(ValueError):
+            significance.select_loudest_ifar_index(np.array([]), np.array([]))
+
 
 # create and populate unittest's test suite
 suite = unittest.TestSuite()

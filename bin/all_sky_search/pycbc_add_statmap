@@ -640,8 +640,16 @@ while True:
         )
         break
 
+    # Break saturated IFAR ties deterministically by ranking statistic (matching PR 5)
     max_each_combo = {
-        combo: sep_fg_data[combo].data[ifar_key][:].argmax()
+        combo: significance.select_loudest_ifar_index(
+            sep_fg_data[combo].data[ifar_key][:],
+            stat_values=(
+                sep_fg_data[combo].data["stat"][:]
+                if "stat" in sep_fg_data[combo].data
+                else None
+            ),
+        )
         for combo in all_ifo_combos
         if len(sep_fg_data[combo].data[ifar_key][:]) > 0
     }
@@ -649,16 +657,31 @@ while True:
         combo: sep_fg_data[combo].data[ifar_key][:][hidx]
         for combo, hidx in max_each_combo.items()
     }
+    max_stats = {
+        combo: (
+            sep_fg_data[combo].data["stat"][:][hidx]
+            if "stat" in sep_fg_data[combo].data
+            else float("-inf")
+        )
+        for combo, hidx in max_each_combo.items()
+    }
 
     logger.info("Maximum IFAR values per combination:")
     for k in max_ifars:
         logger.info("%s: %.3g", k, max_ifars[k])
     if args.verbose:  # Logging statements
-        max_combd = combined_fg_data.data[ifar_key].argmax()
+        max_combd = significance.select_loudest_ifar_index(
+            combined_fg_data.data[ifar_key][:],
+            stat_values=(
+                combined_fg_data.data["stat"][:]
+                if "stat" in combined_fg_data.data
+                else None
+            ),
+        )
         max_combd_ifar = combined_fg_data.data[ifar_key][max_combd]
         logger.info("combined: %.3g", max_combd_ifar)
 
-    maxcombo = max(max_ifars, key=lambda k: max_ifars[k])
+    maxcombo = max(max_ifars, key=lambda k: (max_ifars[k], max_stats[k]))
     max_ifar_idx = max_each_combo[maxcombo]
     max_ifar = max_ifars[maxcombo]
     if not max_ifar > args.hierarchical_removal_ifar_thresh:

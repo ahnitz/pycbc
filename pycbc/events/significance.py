@@ -642,3 +642,30 @@ def combine_fars(
         combined_far += contrib
 
     return combined_far
+
+
+def select_loudest_ifar_index(ifar_values, stat_values=None):
+    """
+    Return the index of the loudest event by ``ifar_values``, breaking ties
+    with ``stat_values``.
+
+    Parameters
+    ----------
+    ifar_values : array_like
+        1-D array of inverse false-alarm rates (for example ``ifar_exc``).
+    stat_values : array_like, optional
+        1-D array of ranking statistic values used to break ties in
+        ``ifar_values`` via :func:`numpy.lexsort`. Default is ``None``.
+
+    Returns
+    -------
+    int
+        Index of the loudest event.
+    """
+    primary = np.asarray(ifar_values)
+    if len(primary) == 0:
+        raise ValueError("attempt to get argmax of an empty sequence")
+    if stat_values is not None:
+        # numpy.lexsort puts the primary key last; breaking ties by largest stat
+        return int(np.lexsort((np.asarray(stat_values), primary))[-1])
+    return int(np.argmax(primary))
