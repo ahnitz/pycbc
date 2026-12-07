@@ -911,7 +911,8 @@ class Relative(DistMarg, BaseGaussianNoise):
         self.prec_version = None if (pv := mcfg["prec_version"]) is None else int(pv)
         self.split_coprec = bool(str_to_bool(mcfg["split_coprec"]))
         self.dt_g = min(float(mcfg["dt_g"]), 0.00025)
-        self._last_rqmc_cache, self._eim_active, self._current_z_int = None, False, None
+        self._last_rqmc_cache = self._current_z_int = self._eim_cal_bounds = None
+        self._eim_active = False
         fid, p = self.fid_params, math.pi
         d0 = {"tc": 0.0, "ra": p, "dec": 0.0, "inclination": 0.0, "polarization": p}
         for k, v in (d0 | {"distance": dref}).items():
@@ -1109,7 +1110,7 @@ class Relative(DistMarg, BaseGaussianNoise):
         """Disable event-local EIM-ROQ acceleration and clear cached operators."""
         self._eim_active = False
         self._eim_idx = self._f_eim = self._inv_carriers_eim = None
-        self._w_roq = self._w_pk = self._b_roq = None
+        self._w_roq = self._w_pk = self._b_roq = self._eim_cal_bounds = None
 
     def build_eim_roq(self, calibration_params, max_rank=36, ridge_rel=1e-12, tol=1e-4):
         """Calibrate event-local mode-space EIM-ROQ from intrinsic snapshots."""
@@ -1129,13 +1130,9 @@ class Relative(DistMarg, BaseGaussianNoise):
         w_c[:, :-1] += 0.5 * b0_c
         w_c[:, 1:] += 0.5 * b0_c
         wf = np.sqrt(np.maximum(w_c.sum(0), 1e-6 * w_c.max()))
-        _, sv, vh = np.linalg.svd(
-            snaps.reshape(-1, n_e) * wf[None], full_matrices=False
-        )
+        _, sv, vh = np.linalg.svd(snaps.reshape(-1, n_e) * wf[None], False)
         rt = int(np.sum(sv >= float(tol) * max(float(sv[0]), 1e-30)))
         rank = min(int(max_rank), n_e, len(sv), max(min(12, n_e, len(sv)), rt))
-        if rank < 1:
-            return self.clear_eim_roq()
         idx = ctg(np.sort(scipy_qr(vh[:rank], pivoting=True)[2][:rank]), np.int64)
         self._eim_idx, self._f_eim = idx, ctg(self.f_edges[idx], np.float64)
         self._inv_carriers_eim = ctg(self.inv_carriers_edges[:, idx], np.complex128)
@@ -1148,8 +1145,8 @@ class Relative(DistMarg, BaseGaussianNoise):
             sc_w = snaps[:, ci == c, :].reshape(-1, n_e) * wc[None]
             sc_i = sc_w[:, idx]
             gram = sc_i.conj().T @ sc_i
-            lam = ridge_rel * float(np.trace(gram).real) / rank
-            sol = np.linalg.solve(gram + lam * eye_r, sc_i.conj().T @ sc_w)
+            gram += (ridge_rel * float(np.trace(gram).real) / rank) * eye_r
+            sol = np.linalg.solve(gram, sc_i.conj().T @ sc_w)
             tc = (wc[idx, None] * sol) / wc[None]
             t0_c[c] = 0.5 * (tc[:, :-1] + tc[:, 1:])
             t1_c[c] = (tc[:, 1:] - tc[:, :-1]) * inv_df
@@ -1165,14 +1162,20 @@ class Relative(DistMarg, BaseGaussianNoise):
             a0, a1 = t0_c[c1], t1_c[c1]
             for c2 in acs[ia:]:
                 b0h, b1h = t0_c[c2].conj().T, t1_c[c2].conj().T
-                for d in range(n_ifo):
-                    v0, v1, v2 = (b[d, c1, c2][None] for b in (b0, b1, b2))
-                    m1 = (a0 * v0 + a1 * v1) @ b0h
-                    b_roq[d, c1, c2] = blk = m1 + (a0 * v1 + a1 * v2) @ b1h
-                    if c1 != c2:
-                        b_roq[d, c2, c1] = blk.conj().T
+                v0, v1, v2 = (b[:, c1, c2, None] for b in (b0, b1, b2))
+                blk = (a0 * v0 + a1 * v1) @ b0h + (a0 * v1 + a1 * v2) @ b1h
+                b_roq[:, c1, c2] = blk
+                if c1 != c2:
+                    b_roq[:, c2, c1] = blk.conj().swapaxes(-1, -2)
+        cb, num = {}, (int, float, np.number)
+        for k, v0 in calibration_params[0].items():
+            if isinstance(v0, num) and not isinstance(v0, bool):
+                vs = [float(p[k]) for p in calibration_params if k in p]
+                lo, hi = min(vs), max(vs)
+                pad = 0.25 * (hi - lo) + 1e-6 * max(1.0, 0.5 * (abs(lo) + abs(hi)))
+                cb[k] = (lo - pad, hi + pad)
         self._w_roq, self._w_pk, self._b_roq = w_roq, w_pk, b_roq
-        self._eim_active = True
+        self._eim_cal_bounds, self._eim_active = cb, True
         return True
 
     def eval_extrinsic_marg(self, params, z_int=None, return_cache=False, use_eim=True):
@@ -1213,10 +1216,10 @@ class Relative(DistMarg, BaseGaussianNoise):
                 r = st.r_edges[k]
                 v = r if eim else st.r0[k]
                 dk = np.real(v.conj() @ (br @ v) if eim else np.sum(v * v.conj() * br))
-                num = float(
-                    np.max(np.abs(wp @ (r if eim else r.astype(np.complex64))) ** 2)
-                )
-                rho2 += num / max(float(dk), 1e-30) * wt
+                dk_v = float(dk)
+                rv = r if eim else r.astype(np.complex64)
+                num = float(np.max(np.abs(wp @ rv) ** 2))
+                rho2 += num / (dk_v if dk_v > 1e-30 else 1e-30) * wt
         return float(0.5 * rho2 - 4.0 * math.log(max(math.sqrt(max(rho2, 0.0)), 1.0)))
 
     def _ensure_m_stack(self, state):
@@ -1224,10 +1227,9 @@ class Relative(DistMarg, BaseGaussianNoise):
             np, is_eim = numpy, state.r0 is None
             k_s = state.r_edges.shape[0]
             m = np.empty((len(self.ifos), k_s, k_s), np.complex128)
+            re, r0, r1 = state.r_edges, state.r0, state.r1
             grp = [
-                (c, state.r_edges[s], None, s)
-                if is_eim
-                else (c, state.r0[s], state.r1[s], s)
+                (c, re[s], None, s) if is_eim else (c, r0[s], r1[s], s)
                 for c, s in self._c_groups
             ]
             b0, b1, b2 = self._b0_all, self._b1_all, self._b2_all
@@ -1238,14 +1240,13 @@ class Relative(DistMarg, BaseGaussianNoise):
                         blk = (ga[None] @ self._b_roq[:, c1, c2]) @ np.conj(gb.T)[None]
                     else:
                         v0, v1, v2 = (b[:, c1, c2, None] for b in (b0, b1, b2))
-                        blk = (ga[None] * v0 + g1a[None] * v1) @ np.conj(gb.T) + (
-                            ga[None] * v1 + g1a[None] * v2
-                        ) @ np.conj(g1b.T)
+                        blk = (ga[None] * v0 + g1a[None] * v1) @ np.conj(gb.T)
+                        blk += (ga[None] * v1 + g1a[None] * v2) @ np.conj(g1b.T)
                     m[:, sa[:, None], sb[None, :]] = blk
                     if i != j:
                         m[:, sb[:, None], sa[None, :]] = np.conj(blk.swapaxes(-1, -2))
             di = np.arange(k_s)
-            m[:, di, di] = m[:, di, di].real
+            m[:, di, di] = np.maximum(m[:, di, di].real, 0.0)
             state.m_stack = m
         return state.m_stack
 
@@ -1253,18 +1254,19 @@ class Relative(DistMarg, BaseGaussianNoise):
         """Evaluate J-frame modes on bin edges/EIM knots and factor overlaps M_d."""
         np, ctg = numpy, numpy.ascontiguousarray
         eim = bool(use_eim and self._eim_active)
+        if eim and (cb := self._eim_cal_bounds):
+            eim = all(cb[k][0] <= params[k] <= cb[k][1] for k in cb if k in params)
         jm = self._extract_jmodes(self._f_eim if eim else self.f_edges, params)
         al, ci = self.is_aligned_single_stream, self.stream_carrier
         hp, hn = jm.h_pos[self._pos_idx], jm.h_neg_conj[self._neg_idx]
         raw = hp if (al or not self.n_neg_streams) else np.vstack((hp, hn))
         invc = self._inv_carriers_eim if eim else self.inv_carriers_edges
         r_e = ctg(raw * invc[ci], np.complex128)
-        if eim:
-            st = IntrinsicModeState(jm, r_e, None, None, None, al)
-        else:
+        r0 = r1 = None
+        if not eim:
             r0 = ctg(0.5 * (r_e[:, :-1] + r_e[:, 1:]), np.complex128)
             r1 = ctg((r_e[:, 1:] - r_e[:, :-1]) / self.df_bins[None], np.complex128)
-            st = IntrinsicModeState(jm, r_e, r0, r1, None, al)
+        st = IntrinsicModeState(jm, r_e, r0, r1, None, al)
         return (self._ensure_m_stack(st), st)[1] if compute_m else st
 
     def dominant_snr_peaks(self, state, t_lo, t_hi):
@@ -1360,10 +1362,8 @@ class Relative(DistMarg, BaseGaussianNoise):
                         za = ctg(wa[c][:, gsl] @ bm, complex)
                     else:
                         wag = wa[c, gsl] if use64 else wa[c, gsl].astype(complex)
-                        za = ctg(
-                            np.stack([wag[:, s] @ bm[s] for s in self._band_sl], 0),
-                            complex,
-                        )
+                        bsl = [wag[:, s] @ bm[s] for s in self._band_sl]
+                        za = ctg(np.stack(bsl, 0), complex)
                     res = z_lagrange6_c(za, st_cols, u_frac, self.dt_g, self._band_fhet)
                 elif is_eim:
                     res = (np.sum(wa[c][:, gsl], 0) @ bm).astype(np.complex128)

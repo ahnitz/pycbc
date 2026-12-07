@@ -1013,9 +1013,12 @@ def sample_psi_marg_phi_dist_c(double complex[:, ::1] cp, double complex[:, ::1]
             for i in range(16): _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, _PSI16_S1[i], _PSI16_S2[i], cm_r, cm_i, qc_r, qc_i); ev = _ell_approx_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), &dp, 1) if use_i0e else _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 1, ell_phi, NULL, NULL); ell_psi[i] = ev; lbest, kp = (ev, i) if ev > lbest else (lbest, kp); y_min = ev if ev < y_min else y_min
             if screen_only: yl, ym, yr = ell_psi[(kp + 15) % 16], ell_psi[kp], ell_psi[(kp + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0; ev = _eval_psi_max_c((kp + delta) * dpsi, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi); out_v[j] = ev if ev > lbest else lbest; continue
             b_sum, fb[0], fb[16], n_g, w_u, w_b = 0.0, 0.0, 1.0, 0, 0.05, 0.95
-            for i in range(16): pb[i] = cmath.exp(0.5 * (ell_psi[i] + ell_psi[(i + 1) % 16]) - lbest); b_sum += pb[i]
-            for i in range(16): pb[i] /= b_sum; fb[i + 1] = fb[i] + pb[i]
-            if (lbest - y_min) >= 4.0:
+            if not cmath.isfinite(lbest) or lbest <= -1e290:
+                for i in range(16): pb[i], fb[i + 1] = 0.0625, (i + 1) * 0.0625
+            else:
+                for i in range(16): ev = 0.5 * (ell_psi[i] + ell_psi[(i + 1) % 16]) - lbest; pb[i] = cmath.exp(ev) if ev > -700.0 else 0.0; b_sum += pb[i]
+                for i in range(16): pb[i] = (pb[i] / b_sum if b_sum > 0.0 and cmath.isfinite(b_sum) else (1.0 if i == kp else 0.0)); fb[i + 1] = (fb[i] + pb[i]) if b_sum > 0.0 and cmath.isfinite(b_sum) else (1.0 if i >= kp else 0.0)
+            if cmath.isfinite(lbest) and (lbest - y_min) >= 4.0:
                 i0, i1, v1 = kp, (-1 if not use_i0e else (kp + 8) % 16), (-1e300 if not use_i0e else ell_psi[(kp + 8) % 16])
                 if not use_i0e:
                     for i in range(16): v1, i1 = (ell_psi[i], i) if (2 <= ((i - i0 + 16) % 16) <= 14 and ell_psi[i] >= ell_psi[(i + 15) % 16] and ell_psi[i] >= ell_psi[(i + 1) % 16] and ell_psi[i] > v1) else (v1, i1)
@@ -1026,7 +1029,9 @@ def sample_psi_marg_phi_dist_c(double complex[:, ::1] cp, double complex[:, ::1]
                     mug[ip], sigg[ip], wgr[ip] = cmath.fmod(xc1 + 2.0 * M_PI, M_PI), cmath.fmin(0.45, cmath.fmax(0.005, sg1)), ym + (0.5 * d1 * delta if d2 < -1e-9 else 0.0); bv0 = wgr[ip] if wgr[ip] > bv0 else bv0
                 ws, n_g, w_u, w_b = 0.0, nc, 0.015, 0.085
                 for ip in range(nc): wg[ip] = cmath.exp(wgr[ip] - bv0) * sigg[ip]; ws += wg[ip]
-                for ip in range(nc): wg[ip] = 0.90 * wg[ip] / ws
+                if ws <= 0.0 or not cmath.isfinite(ws): n_g, w_u, w_b = 0, 0.05, 0.95
+                else:
+                    for ip in range(nc): wg[ip] = 0.90 * wg[ip] / ws
             ut, lo, hi = cmath.fmin(1.0 - 1e-12, cmath.fmax(1e-12, u_psi[j])), 0.0, M_PI
             for it in range(28): mid = 0.5 * (lo + hi); _psi_mix_eval_c(mid, w_u, w_b, fb, pb, n_g, wg, mug, sigg, &cmid, NULL); lo, hi = (lo, mid) if cmid >= ut else (mid, hi)
             psi_j = 0.5 * (lo + hi); _psi_mix_eval_c(psi_j, w_u, w_b, fb, pb, n_g, wg, mug, sigg, NULL, &pmid); psi_v[j], lq_v[j] = psi_j, cmath.log(cmath.fmax(pmid, 1e-300))

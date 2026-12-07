@@ -378,6 +378,40 @@ mass2_ref = 21.8
             with PosteriorFile(fp_path, "r") as fp:
                 self.assertEqual(float(fp.attrs["mass1_ref"]), 35.3)
 
+        # 5) Extreme >2000-nat single-bin psi spike / underflow guard
+        from pycbc.inference.models.relbin_cpu import sample_psi_marg_phi_dist_c
+
+        z9 = np.zeros((1, 9), np.complex128)
+        for amp in (100.0, 0.0):
+            cp, cn = np.zeros((1, 5), np.complex128), np.zeros((1, 5), np.complex128)
+            q0 = z9.copy()
+            cp[0, 2], q0[0, 4] = amp, 1.0
+            out, pa, lqa = sample_psi_marg_phi_dist_c(
+                cp,
+                cn,
+                q0,
+                z9,
+                z9,
+                np.array([0.5]),
+                np.array([0.0]),
+                100.0,
+                10.0,
+                1000.0,
+                10.0,
+                1,
+                1,
+                0.0,
+                2.0,
+                np.zeros(16),
+                math.log(10.0),
+                1.0,
+            )
+            self.assertTrue(
+                np.all(np.isfinite(out))
+                and np.all(np.isfinite(pa))
+                and np.all(np.isfinite(lqa))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2470,7 +2470,6 @@ def hierarchical_bank_scan(
     use_matchedfilter=True,
 ):
     """Multi-detector template scan + Fibonacci sky/inclination map + Voronoi seeds."""
-    import math
     from scipy.special import logsumexp
     from pycbc.detector import Detector
 
@@ -2486,7 +2485,7 @@ def hierarchical_bank_scan(
     n_ifo, n_tmpl = len(ifos), h_mat.shape[0]
     tc_lo, tc_hi = float(tc_bounds[0]), float(tc_bounds[1])
     t0_w = tc_lo - 0.05
-    n_w = max(1, min(n_t, math.ceil((tc_hi - tc_lo + 0.1) / dt) + 1))
+    n_w = max(1, min(n_t, int(np.ceil((tc_hi - tc_lo + 0.1) / dt)) + 1))
     freqs, ks = np.arange(n_f, dtype=float) * df, np.arange(n_f)
     d_w, sig2 = np.zeros((n_ifo, n_f), complex), np.empty((n_ifo, n_tmpl), float)
     h_a2 = np.abs(np.where(np.isfinite(h_mat), h_mat, 0.0)) ** 2
@@ -2495,13 +2494,13 @@ def hierarchical_bank_scan(
         fl = float(lo[ifo] if isinstance(lo, dict) else lo)
         fh = float(hi[ifo] if isinstance(hi, dict) else hi)
         pa = np.asarray(psds[ifo], float)[:n_f]
-        ok = (ks >= max(1, int(fl / df))) & (ks <= min(n_f - 1, math.ceil(fh / df)))
+        ok = (ks >= max(1, int(fl / df))) & (ks <= min(n_f - 1, int(np.ceil(fh / df))))
         ok &= (pa > 0) & np.isfinite(pa)
         ok_a |= ok
         inv_p = np.where(ok, 1.0 / np.maximum(pa, 1e-300), 0.0)
         sig2[di] = np.maximum(4.0 * df * (h_a2 @ inv_p), 1e-30)
         ad = np.where(np.isfinite(a0 := np.asarray(fd[ifo], complex)[:n_f]), a0, 0.0)
-        ph = 2j * math.pi * freqs * (t0_w - float(getattr(fd[ifo], "epoch", 0)))
+        ph = 2j * np.pi * freqs * (t0_w - float(getattr(fd[ifo], "epoch", 0)))
         d_w[di] = ad * inv_p * np.exp(ph) * (4.0 * df)
     hu = np.where(ok_a[None] & np.isfinite(h_mat), h_mat, 0.0)
     dsc = max(float(np.max(np.abs(d_w))), 1e-300)
@@ -2527,7 +2526,7 @@ def hierarchical_bank_scan(
     best_t, n_pix = int(ranked[0]), 1536
     ip = np.arange(n_pix, dtype=float) + 0.5
     dec_p = np.arcsin(1.0 - 2.0 * ip / n_pix)
-    ra_p = (2.0 * math.pi * ip / ((1.0 + math.sqrt(5.0)) * 0.5)) % (2.0 * math.pi)
+    ra_p = (2.0 * np.pi * ip / ((1.0 + sqrt(5.0)) * 0.5)) % (2.0 * np.pi)
     tc_m, ntc = 0.5 * (tc_lo + tc_hi), min(33, max(9, int((tc_hi - tc_lo) / 0.004) + 1))
     tc_g = np.linspace(tc_lo, tc_hi, ntc)
     fp_p, fc_p, dt_p = (np.empty((n_ifo, n_pix)) for _ in range(3))
@@ -2563,27 +2562,16 @@ def hierarchical_bank_scan(
     seeds = [tp[i] for i in s_idx] if tp is not None else [int(i) for i in s_idx]
     anc = [seeds[0]]
     if tp is not None and len(seeds) > 1 and "mass1" in tp[s_idx[0]]:
-        mcs = [
-            ((p["mass1"] * p["mass2"]) ** 0.6) / ((p["mass1"] + p["mass2"]) ** 0.2)
-            for p in seeds
-        ]
+        p12 = np.array([(p["mass1"], p["mass2"]) for p in seeds], float)
+        mcs = (p12[:, 0] * p12[:, 1]) ** 0.6 / p12.sum(1) ** 0.2
         if (max(mcs) / max(min(mcs), 1e-6) - 1.0) > 0.15:
             anc = seeds[: min(4, len(seeds))]
-    return {
-        "best_template_idx": best_t,
-        "ranked_indices": ranked,
-        "template_snr2": t_snr2,
-        "z_peaks": np.max(np.abs(z_dt), 2),
-        "seeds": seeds,
-        "seed_weights": wc[: len(seeds)],
-        "fiducial_anchors": anc,
-        "sky_ra": ra_p[sky_top],
-        "sky_dec": dec_p[sky_top],
-        "sky_probs": sky_p,
-        "tc_peak": float(tc_g[ij[1]]),
-        "cos_theta_peak": float(cth_g[ij[0], 0, 0]),
-        "backend": backend,
-    }
+    out = dict(best_template_idx=best_t, ranked_indices=ranked, template_snr2=t_snr2)
+    out.update(z_peaks=np.max(np.abs(z_dt), 2), seeds=seeds, backend=backend)
+    out.update(seed_weights=wc[: len(seeds)], fiducial_anchors=anc, sky_probs=sky_p)
+    out.update(sky_ra=ra_p[sky_top], sky_dec=dec_p[sky_top])
+    out.update(tc_peak=float(tc_g[ij[1]]), cos_theta_peak=float(cth_g[ij[0], 0, 0]))
+    return out
 
 
 __all__ = [
