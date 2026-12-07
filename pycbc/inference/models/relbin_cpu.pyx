@@ -736,11 +736,9 @@ cdef struct _DPar:
     double *tab
     int ntab
     bint is_pl
-
 cdef inline void _lag6_w(double u, double *lv) noexcept nogil:
     cdef double d0 = u, d1 = u - 1.0, d2 = u - 2.0, d3 = u - 3.0, d4 = u - 4.0, d5 = u - 5.0
     lv[0], lv[1], lv[2], lv[3], lv[4], lv[5] = -(d1 * d2 * d3 * d4 * d5) / 120.0, (d0 * d2 * d3 * d4 * d5) / 24.0, -(d0 * d1 * d3 * d4 * d5) / 12.0, (d0 * d1 * d2 * d4 * d5) / 12.0, -(d0 * d1 * d2 * d3 * d5) / 24.0, (d0 * d1 * d2 * d3 * d4) / 120.0
-
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.cdivision(True)
@@ -748,8 +746,8 @@ def summary_time_grid_c(double[::1] freqs, double complex[:, ::1] wd_h0, long[::
     """Compute time-grid relative-binning summary arrays (a0, a1)."""
     cdef int n_c = wd_h0.shape[0], n_bins = bin_edges.shape[0] - 1, n_f = freqs.shape[0], stride = 1 if n_t < 48 else (16 if (n_t // 12) >= 16 else (n_t // 12)), n_ct = ((n_t - 1) // stride + 6) if stride > 1 else n_t, b, i, i1, s0, s1, m, g, q, r, c, scnt, any_nz
     cdef double df0 = (freqs[1] - freqs[0]) if n_f > 1 else 0.0, dt_c = dt_g * stride, t_c0 = t_min - 2.0 * dt_c, w_max = (0.10 / (M_PI * dt_c)) if stride > 1 else 1e300, f_sub, fv, fp, dfm, ph, wr, wi, w1r, w1i, nxt, cr, ci, dr, di, a0r, a0i, a1r, a1i
-    cdef double complex[:, :, ::1] a0v, a1v
-    a0 = numpy.zeros((n_c, n_bins, n_t), dtype=numpy.complex128); a1 = numpy.zeros((n_c, n_bins, n_t), dtype=numpy.complex128); a0v, a1v = a0, a1
+    a0 = numpy.zeros((n_c, n_bins, n_t), dtype=numpy.complex128); a1 = numpy.zeros((n_c, n_bins, n_t), dtype=numpy.complex128)
+    cdef double complex[:, :, ::1] a0v = a0, a1v = a1
     cdef double[::1] er = numpy.empty(n_ct), ei = numpy.empty(n_ct), rr = numpy.empty(n_ct), ri = numpy.empty(n_ct)
     cdef double[:, ::1] c0r = numpy.empty((n_c, n_ct)), c0i = numpy.empty((n_c, n_ct)), c1r = numpy.empty((n_c, n_ct)), c1i = numpy.empty((n_c, n_ct)), lw = numpy.zeros((stride, 6))
     with nogil:
@@ -803,8 +801,8 @@ def harmonics_q_c(double complex[:, :, ::1] mpp, double complex[:, :, ::1] mpn, 
     """Evaluate quadratic harmonic arrays (q0, qpn, qnp) directly."""
     cdef int m_pts = y_p.shape[0], nu = y_p.shape[1], nq = 2 * max_qm + 1, m, k1, k2, r1, r2, n_ord, n_neg
     cdef double complex yp1, yn1, vpn
-    cdef double complex[:, ::1] q0v, qpnv, qnpv
-    q0 = numpy.zeros((m_pts, nq), dtype=numpy.complex128); qpn = numpy.zeros((m_pts, nq), dtype=numpy.complex128); qnp = numpy.zeros((m_pts, nq), dtype=numpy.complex128); q0v, qpnv, qnpv = q0, qpn, qnp
+    q0 = numpy.zeros((m_pts, nq), dtype=numpy.complex128); qpn = numpy.zeros((m_pts, nq), dtype=numpy.complex128); qnp = numpy.zeros((m_pts, nq), dtype=numpy.complex128)
+    cdef double complex[:, ::1] q0v = q0, qpnv = qpn, qnpv = qnp
     with nogil:
         for m in range(m_pts):
             for k1 in range(nu):
@@ -818,13 +816,13 @@ def harmonics_q_c(double complex[:, :, ::1] mpp, double complex[:, :, ::1] mpn, 
     return q0, qpn, qnp
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def eval_z_small_c(double complex[:, ::1] wa_c, double complex[:, ::1] rc, long[::1] b_starts, double[::1] f_hets, long[:, ::1] st_cols, double[::1] u_frac, double dt_g):
+def eval_z_small_c(float complex[:, ::1] wa_c, float complex[:, ::1] rc, long[::1] b_starts, double[::1] f_hets, long[:, ::1] st_cols, double[::1] u_frac, double dt_g):
     """Direct 6-pt de-heterodyned evaluation for small point batches (<= 8)."""
     cdef int n_pts = st_cols.shape[0], n_b = b_starts.shape[0] - 1, n_k = rc.shape[1], j, b, i, k, m, col
     cdef double ph, theta, lv[6]
     cdef double complex ce_step, wc, cs[6]
-    cdef double complex[:, ::1] ov
-    out = numpy.zeros((n_pts, n_k), dtype=numpy.complex128); ov = out
+    out = numpy.zeros((n_pts, n_k), dtype=numpy.complex128)
+    cdef double complex[:, ::1] ov = out
     with nogil:
         for j in range(n_pts):
             _lag6_w(u_frac[j], lv)
@@ -834,21 +832,22 @@ def eval_z_small_c(double complex[:, ::1] wa_c, double complex[:, ::1] rc, long[
                 for m in range(6):
                     col = st_cols[j, m]
                     for i in range(b_starts[b], b_starts[b + 1]):
-                        wc = (lv[m] * cs[m]) * wa_c[col, i]
-                        for k in range(n_k): ov[j, k] += wc * rc[i, k]
+                        wc = (lv[m] * cs[m]) * <double complex>wa_c[col, i]
+                        for k in range(n_k): ov[j, k] += wc * <double complex>rc[i, k]
     return out
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def z_lagrange6_c(double complex[:, :, ::1] z_bands, long[:, ::1] st_cols, double[::1] u_frac, double dt_g, double[::1] f_hets):
+def z_lagrange6_c(float complex[:, :, ::1] z_bands, long[:, ::1] st_cols, double[::1] u_frac, double dt_g, double[::1] f_hets):
     """6-pt de-heterodyned multi-band Lagrange interpolation -> (n_pts, n_k)."""
     cdef int n_b = z_bands.shape[0], n_pts = st_cols.shape[0], n_k = z_bands.shape[2], j, b, k, m, col
     cdef double theta, ph, lv[6]
     cdef double complex e0, ce_step, w
-    cdef double complex[:, ::1] ce_k = numpy.empty((n_b, 6), dtype=numpy.complex128), out_v
+    cdef double complex[:, ::1] ce_k = numpy.empty((n_b, 6), dtype=numpy.complex128)
     for b in range(n_b):
         theta = 2.0 * M_PI * f_hets[b] * dt_g; ce_step = cmath.cos(theta) + 1j * cmath.sin(theta); ce_k[b, 0] = 1.0
         for m in range(1, 6): ce_k[b, m] = ce_k[b, m - 1] * ce_step
-    out = numpy.zeros((n_pts, n_k), dtype=numpy.complex128); out_v = out
+    out = numpy.zeros((n_pts, n_k), dtype=numpy.complex128)
+    cdef double complex[:, ::1] out_v = out
     with nogil:
         for j in range(n_pts):
             _lag6_w(u_frac[j], lv)
@@ -856,17 +855,16 @@ def z_lagrange6_c(double complex[:, :, ::1] z_bands, long[:, ::1] st_cols, doubl
                 ph = -2.0 * M_PI * f_hets[b] * dt_g * u_frac[j]; e0 = cmath.cos(ph) + 1j * cmath.sin(ph)
                 for m in range(6):
                     col, w = st_cols[j, m], lv[m] * (e0 * ce_k[b, m])
-                    for k in range(n_k): out_v[j, k] += w * z_bands[b, col, k]
+                    for k in range(n_k): out_v[j, k] += w * <double complex>z_bands[b, col, k]
     return out
-_X12_A, _W12_A = _roots_legendre(12); _X8_A, _W8_A = _roots_legendre(8); _X4_A, _W4_A = _roots_legendre(4); _HX4_A, _HW4_A = numpy.polynomial.hermite_e.hermegauss(4); _PSI16_A = (2.0 * numpy.pi / 16.0) * numpy.arange(16, dtype=numpy.float64); _PHI16_A = _PSI16_A[:, None] * numpy.arange(9, dtype=numpy.float64)[None, :]
+_X12_A, _W12_A = _roots_legendre(12); _X8_A, _W8_A = _roots_legendre(8); _X4_A, _W4_A = _roots_legendre(4); _HX4_A, _HW4_A = numpy.polynomial.hermite_e.hermegauss(4); _PSI16_A = (2.0 * numpy.pi / 16.0) * numpy.arange(16, dtype=numpy.float64); _PHI32_A = ((2.0 * numpy.pi / 32.0) * numpy.arange(16, dtype=numpy.float64))[:, None] * numpy.arange(9, dtype=numpy.float64)[None, :]
 cdef double[::1] _GL12_X = numpy.ascontiguousarray(_X12_A, float), _GL12_LW = numpy.ascontiguousarray(numpy.log(_W12_A), float), _GL8_X = numpy.ascontiguousarray(_X8_A, float), _GL8_LW = numpy.ascontiguousarray(numpy.log(_W8_A), float), _GL4_X = numpy.ascontiguousarray(_X4_A, float), _GL4_LW = numpy.ascontiguousarray(numpy.log(_W4_A), float), _GH4_X = numpy.ascontiguousarray(_HX4_A, float), _GH4_W = numpy.ascontiguousarray(_HW4_A, float)
 cdef double complex[::1] _PSI16_S1 = numpy.ascontiguousarray(numpy.cos(_PSI16_A) - 1j * numpy.sin(_PSI16_A), complex), _PSI16_S2 = numpy.ascontiguousarray(numpy.asarray(_PSI16_S1) ** 2, complex)
-cdef double[:, ::1] _PHI16_C = numpy.ascontiguousarray(numpy.cos(_PHI16_A), float), _PHI16_S = numpy.ascontiguousarray(numpy.sin(_PHI16_A), float)
+cdef double[:, ::1] _PHI32_C = numpy.ascontiguousarray(numpy.cos(_PHI32_A), float), _PHI32_S = numpy.ascontiguousarray(numpy.sin(_PHI32_A), float)
 cdef inline double _logpdf_d_c(double d, _DPar *dp) noexcept nogil:
     if dp.is_pl: return dp.pl0 + dp.pla * cmath.log(d)
     cdef double pos = (cmath.log(d) - dp.lnd0) * dp.idln
-    cdef int idx = <int>cmath.floor(pos)
-    idx = 0 if idx < 0 else (dp.ntab - 2 if idx > dp.ntab - 2 else idx)
+    cdef int idx = 0 if <int>cmath.floor(pos) < 0 else (dp.ntab - 2 if <int>cmath.floor(pos) > dp.ntab - 2 else <int>cmath.floor(pos))
     return dp.tab[idx] + (pos - idx) * (dp.tab[idx + 1] - dp.tab[idx])
 cdef inline double _lse_c(double *v, int n, double mv) noexcept nogil:
     cdef double acc = 0.0
@@ -883,11 +881,10 @@ cdef double _gl_seg_c(double sh, double hh, double da, double db, int n_gl, doub
         arg = m + h * gx[k]; dn = (1.0 / arg) if u_mode else cmath.exp(arg); u = arg if u_mode else (1.0 / dn); lwn = lh + glw[k] + (dp.pl0 + ((2.0 + dp.pla) if u_mode else (1.0 + dp.pla)) * cmath.log(dn) if dp.is_pl else (2.0 * cmath.log(dn) if u_mode else cmath.log(dn)) + _logpdf_d_c(dn, dp))
         vals[k] = (((x := cmath.fabs(sh) * u) + cmath.log(cs_i0e(x)) - 0.5 * hh * u * u) if phase else (sh * u - 0.5 * hh * u * u)) + lwn; lmax = vals[k] if vals[k] > lmax else lmax
     return _lse_c(vals, n_gl, lmax)
-
 cdef double _dist_gl_scalar_c(double sh_raw, double hh_raw, bint phase, _DPar *dp) noexcept nogil:
-    cdef double sh_f = sh_raw * dp.dref, hh_f = hh_raw * dp.dref * dp.dref
+    cdef double sh_f = sh_raw * dp.dref, hh_f = hh_raw * dp.dref * dp.dref, umin, umax, sig, amp, uc, ulo, uhi, b, du, d_hi, d_lo, dm, res, rho, p_exp, acc, t, w
     if hh_f <= 0.0: return 0.0
-    cdef double umin = 1.0 / dp.d1, umax = 1.0 / dp.d0, sig = 1.0 / cmath.sqrt(hh_f), amp = cmath.fabs(sh_f) if phase else sh_f, uc = cmath.fmin(umax, cmath.fmax(umin, amp / hh_f)), ulo = cmath.fmax(umin, uc - 5.2 * sig), uhi = cmath.fmin(umax, uc + 5.2 * sig), b, du, d_hi, d_lo, dm, res, rho = amp * sig, p_exp, acc, t, w
+    umin, umax, sig, amp = 1.0 / dp.d1, 1.0 / dp.d0, 1.0 / cmath.sqrt(hh_f), cmath.fabs(sh_f) if phase else sh_f; uc = cmath.fmin(umax, cmath.fmax(umin, amp / hh_f)); ulo, uhi, rho = cmath.fmax(umin, uc - 5.2 * sig), cmath.fmin(umax, uc + 5.2 * sig), amp * sig
     cdef int k
     cdef bint need_tail
     if not phase and sh_f < 0.0: b = hh_f * umin - sh_f; du = (-b + cmath.sqrt(b * b + 50.0 * hh_f)) / hh_f; ulo, uhi = umin, cmath.fmin(umax, umin + cmath.fmin(du, 5.2 * sig))
@@ -915,34 +912,39 @@ cdef inline void _eval_sh_hh_c(double phi, double *cm_r, double *cm_i, double *q
 cdef void _rot_psi_s1_c(double complex[:, ::1] cp, double complex[:, ::1] cn, double complex[:, ::1] q0, double complex[:, ::1] qpn, double complex[:, ::1] qnp, int j, int mc, bint no_qm, double complex s1, double complex s2, double *cm_r, double *cm_i, double *qc_r, double *qc_i) noexcept nogil:
     cdef double complex cs1 = conj(s1), cs2 = conj(s2), v, qp, qn, qc
     cdef int m, n
-    v = s1 * cp[j, 0] + cs1 * cn[j, 0]; cm_r[0], cm_i[0] = real(v), 0.0
+    v = s1 * cp[j, 0] + cs1 * cn[j, 0]; cm_r[0], cm_i[0] = real(v), 0.0; v = q0[j, mc] + s2 * qpn[j, mc] + cs2 * qnp[j, mc]; qc_r[0], qc_i[0] = real(v), 0.0
     for m in range(1, 5): v = s1 * cp[j, m] + cs1 * cn[j, m]; cm_r[m], cm_i[m] = real(v), imag(v)
-    v = q0[j, mc] + s2 * qpn[j, mc] + cs2 * qnp[j, mc]; qc_r[0], qc_i[0] = real(v), 0.0
     if not no_qm:
         for n in range(1, mc + 1): qp = q0[j, mc + n] + s2 * qpn[j, mc + n] + cs2 * qnp[j, mc + n]; qn = q0[j, mc - n] + s2 * qpn[j, mc - n] + cs2 * qnp[j, mc - n]; qc = qn + conj(qp); qc_r[n], qc_i[n] = real(qc), imag(qc)
 cdef inline double _refine_phi_c(double phi0, double *cm_r, double *cm_i, double *qc_r, double *qc_i, int mc, _DPar *dp, double *sig_out, double *val_out) noexcept nogil:
     cdef int it, m, m_max = 4 if mc < 4 else mc
     cdef double phi = phi0, c1, s1, cm, sm, nxt, sh, sh1, sh2, hh, hh1, hh2, u, e0, g1, g2 = -10.0
-    for it in range(2):
+    for it in range(3):
         c1, s1, sh, sh1, sh2, hh, hh1, hh2 = cmath.cos(phi), cmath.sin(phi), cm_r[0], 0.0, 0.0, qc_r[0], 0.0, 0.0; cm, sm = c1, s1
         for m in range(1, m_max + 1):
             if m <= 4: e0 = cm_r[m] * cm + cm_i[m] * sm; sh += e0; sh1 += m * (-cm_r[m] * sm + cm_i[m] * cm); sh2 -= (m * m) * e0
             if m <= mc: e0 = qc_r[m] * cm - qc_i[m] * sm; hh += e0; hh1 += m * (-qc_r[m] * sm - qc_i[m] * cm); hh2 -= (m * m) * e0
             nxt = cm * c1 - sm * s1; sm = sm * c1 + cm * s1; cm = nxt
         hh = cmath.fmax(hh, 1e-300); u = cmath.fmin(1.0 / dp.d0, cmath.fmax(1.0 / dp.d1, (sh * dp.dref) / (hh * dp.dref * dp.dref))); g1 = u * dp.dref * sh1 - 0.5 * u * u * dp.dref * dp.dref * hh1; nxt = sh1 - u * dp.dref * hh1; g2 = u * dp.dref * sh2 - 0.5 * u * u * dp.dref * dp.dref * hh2 + (nxt * nxt) / hh
-        if it == 1 or cmath.fabs(g1) < 1e-6: break
-        phi += cmath.fmin(0.22, cmath.fmax(-0.22, (-g1 / g2) if g2 < -1e-6 else (0.05 if g1 > 0.0 else -0.05)))
+        if it == 2 or cmath.fabs(g1) < 1e-6: break
+        phi += cmath.fmin(0.20, cmath.fmax(-0.20, (-g1 / g2) if g2 < -1e-6 else (0.05 if g1 > 0.0 else -0.05)))
     sig_out[0], val_out[0] = (1.0 / cmath.sqrt(cmath.fmax(-g2, 1.0)) if g2 < -1e-6 else 0.5), _ell_approx_c(sh, hh, dp, 1)
     return cmath.fmod(phi + 20.0 * M_PI, 2.0 * M_PI)
 cdef inline double _scan_max_phi_c(double *cm_r, double *cm_i, double *qc_r, double *qc_i, int mc, _DPar *dp, bint log_prior, int refine_mode, double *ell_phi, double *xc_out, double *sig_out) noexcept nogil:
     cdef int k, m, kp = 0
-    cdef double dp16 = 2.0 * M_PI / 16.0, sh_v, hh_v, ev, mp = -1e300, sig_t = 0.2, v_r = -1e300, xc_r = 0.0
+    cdef double dp32 = 2.0 * M_PI / 32.0, se, so, he, ho, e0, e1, mp = -1e300, sig_t = 0.2, v_r = -1e300, xc_r = 0.0, s2_t = 0.2, v2_r = -1e300, x2_r = 0.0
     for k in range(16):
-        sh_v, hh_v = cm_r[0], qc_r[0]
-        for m in range(1, 5): sh_v += cm_r[m] * _PHI16_C[k, m] + cm_i[m] * _PHI16_S[k, m]
-        for m in range(1, mc + 1): hh_v += qc_r[m] * _PHI16_C[k, m] - qc_i[m] * _PHI16_S[k, m]
-        ev = _ell_approx_c(sh_v, cmath.fmax(hh_v, 0.0), dp, log_prior); ell_phi[k] = ev; mp, kp = (ev, k) if ev > mp else (mp, kp)
-    if refine_mode >= 1: xc_r = _refine_phi_c(kp * dp16, cm_r, cm_i, qc_r, qc_i, mc, dp, &sig_t, &v_r)
+        se, so, he, ho = cm_r[0] + cm_r[2] * _PHI32_C[k, 2] + cm_i[2] * _PHI32_S[k, 2] + cm_r[4] * _PHI32_C[k, 4] + cm_i[4] * _PHI32_S[k, 4], cm_r[1] * _PHI32_C[k, 1] + cm_i[1] * _PHI32_S[k, 1] + cm_r[3] * _PHI32_C[k, 3] + cm_i[3] * _PHI32_S[k, 3], qc_r[0], 0.0
+        for m in range(1, mc + 1):
+            if (m & 1) == 0: he += qc_r[m] * _PHI32_C[k, m] - qc_i[m] * _PHI32_S[k, m]
+            else: ho += qc_r[m] * _PHI32_C[k, m] - qc_i[m] * _PHI32_S[k, m]
+        e0, e1 = _ell_approx_c(se + so, cmath.fmax(he + ho, 0.0), dp, log_prior), _ell_approx_c(se - so, cmath.fmax(he - ho, 0.0), dp, log_prior)
+        if e0 > mp: mp, kp = e0, k
+        if e1 > mp: mp, kp = e1, k + 16
+        if ell_phi != NULL and (k & 1) == 0: ell_phi[k >> 1], ell_phi[(k >> 1) + 8] = e0, e1
+    if refine_mode >= 1:
+        xc_r = _refine_phi_c(kp * dp32, cm_r, cm_i, qc_r, qc_i, mc, dp, &sig_t, &v_r); x2_r = _refine_phi_c(((kp + 16) & 31) * dp32, cm_r, cm_i, qc_r, qc_i, mc, dp, &s2_t, &v2_r)
+        if v2_r > v_r: xc_r, sig_t, v_r = x2_r, s2_t, v2_r
     if xc_out != NULL: xc_out[0], sig_out[0] = xc_r, sig_t
     return cmath.fmax(mp, v_r)
 cdef int _tile_gl_nodes(int n_pk, double xc0, double w0, double xc1, double w1, double period, double *out_x, double *out_lw) noexcept nogil:
@@ -963,38 +965,49 @@ cdef int _tile_gl_nodes(int n_pk, double xc0, double w0, double xc1, double w1, 
         mid, half = 0.5 * (ia[m] + ib[m]), 0.5 * (ib[m] - ia[m]); lhalf = cmath.log(half / period)
         for k in range(ing[m]): out_x[cnt] = cmath.fmod(shift + mid + half * (_GL8_X[k] if ing[m] == 8 else _GL4_X[k]) + 2.0 * period, period); out_lw[cnt] = lhalf + (_GL8_LW[k] if ing[m] == 8 else _GL4_LW[k]); cnt += 1
     return cnt
-cdef int _periodic_gl_nodes_c(bint is_psi, double *ell_scan, double y_max, double *cm_r, double *cm_i, double *qc_r, double *qc_i, int mc, _DPar *dp_p, double *out_x, double *out_lw) noexcept nogil:
+cdef int _periodic_gl_nodes_c(bint _u, double *ell_scan, double y_max, double *cm_r, double *cm_i, double *qc_r, double *qc_i, int mc, _DPar *dp_p, double *out_x, double *out_lw) noexcept nogil:
     cdef int i, nc, m, n_pk = 0, i0 = -1, i1 = -1, kp = 0, c_idx[2]
-    cdef double period = M_PI if is_psi else 2.0 * M_PI, dp = period / 16.0, y_min = 1e300, v0 = -1e300, v1 = -1e300, p_thr, xc, sig, val, w_min = cmath.fmax(0.025, 0.6 * dp) if is_psi else 0.02, bx0 = 0.0, bv0 = -1e300, bw0 = 0.1, bx1 = 0.0, bv1 = -1e300, bw1 = 0.1, w_est, yl, ym, yr, d1, d2, delta
+    cdef double period = 2.0 * M_PI, dp = period / 16.0, y_min = 1e300, v0 = -1e300, v1 = -1e300, p_thr, xc, sig, val, bx0 = 0.0, bv0 = -1e300, bw0 = 0.1, bx1 = 0.0, bv1 = -1e300, bw1 = 0.1, w_est, yl, ym, yr, d1, d2, delta
     for i in range(16): y_min = ell_scan[i] if ell_scan[i] < y_min else y_min; kp = i if ell_scan[i] > ell_scan[kp] else kp
     if (y_max - y_min) < 5.0: return _tile_gl_nodes(0, 0.0, 0.0, 0.0, 0.0, period, out_x, out_lw)
     for i in range(16):
-        if ell_scan[i] >= ell_scan[(i - 1 + 16) % 16] and ell_scan[i] >= ell_scan[(i + 1) % 16]:
+        if ell_scan[i] >= ell_scan[(i + 15) % 16] and ell_scan[i] >= ell_scan[(i + 1) % 16]:
             if ell_scan[i] > v0: v1, i1, v0, i0 = v0, i0, ell_scan[i], i
             elif ell_scan[i] > v1: v1, i1 = ell_scan[i], i
     if i0 < 0: i0 = kp
-    p_thr = cmath.fmax(18.0, (0.085 if is_psi else 0.12) * cmath.fmax(y_max, 0.0)); c_idx[0], nc = i0, (2 if i1 >= 0 and ell_scan[i1] >= y_max - p_thr else 1); c_idx[1] = i1
+    p_thr = cmath.fmax(18.0, 0.12 * cmath.fmax(y_max, 0.0)); c_idx[0], c_idx[1], nc = i0, i1, (2 if i1 >= 0 and ell_scan[i1] >= y_max - p_thr else 1)
     for m in range(nc):
-        i = c_idx[m]; yl, ym, yr = ell_scan[(i - 1 + 16) % 16], ell_scan[i], ell_scan[(i + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0; xc = cmath.fmod((i + delta) * dp + 2.0 * period, period)
-        if is_psi: val, sig = (ym + 0.5 * d1 * delta if d2 < -1e-9 else ym), (1.0 / cmath.sqrt(cmath.fmax(-d2 / (dp * dp), 1.0)) if d2 < -1e-9 else 0.5)
-        else: xc = _refine_phi_c(xc, cm_r, cm_i, qc_r, qc_i, mc, dp_p, &sig, &val)
-        w_est = cmath.fmin(0.42 * period, cmath.fmax(w_min, (5.0 if is_psi else 4.5) * sig))
+        i = c_idx[m]; yl, ym, yr = ell_scan[(i + 15) % 16], ell_scan[i], ell_scan[(i + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0
+        xc = _refine_phi_c(cmath.fmod((i + delta) * dp + 2.0 * period, period), cm_r, cm_i, qc_r, qc_i, mc, dp_p, &sig, &val); w_est = cmath.fmin(0.42 * period, cmath.fmax(0.02, 4.5 * sig))
         if n_pk == 0: bx0, bv0, bw0, n_pk = xc, val, w_est, 1
         elif val >= bv0 - 16.0: bx1, bv1, bw1, n_pk = xc, val, w_est, 2
     if n_pk == 2 and bv1 > bv0: bx0, bx1, bv0, bv1, bw0, bw1 = bx1, bx0, bv1, bv0, bw1, bw0
     return _tile_gl_nodes(n_pk, bx0, bw0, bx1, bw1, period, out_x, out_lw)
+cdef inline double _eval_psi_max_c(double psi, double complex[:, ::1] cp, double complex[:, ::1] cn, double complex[:, ::1] q0, double complex[:, ::1] qpn, double complex[:, ::1] qnp, int j, int mc, bint use_i0e, _DPar *dp, double *ell_phi) noexcept nogil:
+    cdef double cm_r[5], cm_i[5], qc_r[9], qc_i[9]
+    cdef double complex s1 = cmath.cos(2.0 * psi) - 1j * cmath.sin(2.0 * psi)
+    _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, s1, s1 * s1, cm_r, cm_i, qc_r, qc_i)
+    return _ell_approx_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), dp, 1) if use_i0e else _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, dp, 1, 1, ell_phi, NULL, NULL)
+cdef inline void _psi_mix_eval_c(double psi, double w_u, double w_b, double *fb, double *pb, int n_g, double *wg, double *mug, double *sigg, double *cdf_out, double *pdf_out) noexcept nogil:
+    cdef double dp = M_PI / 16.0, c = w_u * (psi / M_PI), p = w_u / M_PI, r, z0, s0, cut, x, xr, gval
+    cdef int k = <int>(psi / dp), m
+    k = 0 if k < 0 else (15 if k > 15 else k); c += w_b * (fb[k] + pb[k] * (psi - k * dp) / dp); p += w_b * pb[k] / dp
+    for m in range(n_g):
+        r = 1.4142135623730951 * sigg[m]; z0 = cmath.erf(0.5 * M_PI / r); s0 = -mug[m] if mug[m] <= 0.5 * M_PI else M_PI - mug[m]; cut = (mug[m] + 0.5 * M_PI) if mug[m] <= 0.5 * M_PI else (mug[m] - 0.5 * M_PI)
+        x = cmath.fmod(psi - mug[m] + 2.5 * M_PI, M_PI) - 0.5 * M_PI; xr = x / sigg[m]; gval = (cmath.erf(x / r) - cmath.erf(s0 / r)) / (2.0 * z0) + (1.0 if psi > cut else 0.0); c += wg[m] * gval; p += wg[m] * cmath.exp(-0.5 * xr * xr) / (2.5066282746310002 * sigg[m] * z0)
+    if cdf_out != NULL: cdf_out[0] = c
+    if pdf_out != NULL: pdf_out[0] = p
 @cython.boundscheck(False)
 @cython.wraparound(False)
-def marg_psi_phi_dist_c(double complex[:, ::1] cp, double complex[:, ::1] cn, double complex[:, ::1] q0, double complex[:, ::1] qpn, double complex[:, ::1] qnp, double[::1] lwt, double dref, double dmin, double dmax, double tail_snr, bint phase, bint is_pl, double pl_ln0, double pl_alpha, double[::1] lp_tab, double ln_d0, double inv_dln, bint screen_only=0):
-    """Fused Cython (psi_J, phi_0, d_L) quadrature (or screen_only bound)."""
-    cdef int n_cells = cp.shape[0], mc = (q0.shape[1] - 1) // 2, n_tab = lp_tab.shape[0], j, i, k, ip, np_nodes, nph_nodes, n_acc, n_ph_acc, use_i0e, ibest
+def sample_psi_marg_phi_dist_c(double complex[:, ::1] cp, double complex[:, ::1] cn, double complex[:, ::1] q0, double complex[:, ::1] qpn, double complex[:, ::1] qnp, double[::1] u_psi, double[::1] lw_base, double dref, double dmin, double dmax, double tail_snr, bint phase, bint is_pl, double pl_ln0, double pl_alpha, double[::1] lp_tab, double ln_d0, double inv_dln, bint screen_only=0):
+    """5D RQMC conditional psi_J sampler + 1D (phi_0, d_L) quadrature."""
+    cdef int n_cells = cp.shape[0], mc = (q0.shape[1] - 1) // 2, n_tab = lp_tab.shape[0], j, i, k, ip, it, nph_nodes, n_ph_acc, use_i0e, i0, i1, kp, nc, n_g, c_idx[2]
     cdef _DPar dp = _DPar(dref=dref, d0=dmin, d1=dmax, ts=tail_snr, pl0=pl_ln0, pla=pl_alpha, lnd0=ln_d0, idln=inv_dln, tab=&lp_tab[0], ntab=n_tab, is_pl=is_pl)
-    out = numpy.full(n_cells, -numpy.inf, dtype=numpy.float64)
-    if n_cells == 0: return out
-    cdef double[::1] out_v = out, cmax_v = numpy.empty(n_cells, float)
-    cdef double[:, ::1] scan_all = numpy.empty((n_cells, 16), float)
-    cdef int[::1] ibest_v = numpy.empty(n_cells, numpy.int32)
-    cdef double g_raw = -1e300, g_max = -1e300, p_raw, g_thr, sh_v, hh_v, ev, lbest, phi_max, l_node, m_psi, m_phi, umin = 1.0 / dmax, umax = 1.0 / dmin, log_dmax = cmath.log(dmax) + 2.0, su, hu, uc, lub, yl, ym, yr, d1, d2, delta, psi_e, cm_r[5], cm_i[5], qc_r[9], qc_i[9], ell_phi[16], psi_x[32], psi_lw[32], phi_x[32], phi_lw[32], cell_vals[32], phi_vals[32]
+    out = numpy.full(n_cells, -numpy.inf, dtype=numpy.float64); psi_arr = numpy.zeros(n_cells if not screen_only else 1, float); lq_arr = numpy.zeros(n_cells if not screen_only else 1, float)
+    if n_cells == 0: return out if screen_only else (out, psi_arr, lq_arr)
+    cdef double[::1] out_v = out, cmax_v = numpy.empty(n_cells, float), psi_v = psi_arr, lq_v = lq_arr
+    cdef int[::1] flag_v = numpy.empty(n_cells, numpy.int32)
+    cdef double dpsi = M_PI / 16.0, g_max = -1e300, g_thr, sh_v, hh_v, ev, lbest, y_min, v1, phi_max, m_phi, umin = 1.0 / dmax, umax = 1.0 / dmin, log_dmax = cmath.log(dmax) + 2.0, su, hu, uc, lub, yl, ym, yr, d1, d2, delta, h1, xc1, sg1, psi_j, b_sum, w_u, w_b, bv0, ws, ut, lo, hi, mid, cmid, pmid, cm_r[5], cm_i[5], qc_r[9], qc_i[9], ell_psi[16], ell_phi[16], phi_x[32], phi_lw[32], phi_vals[32], pb[16], fb[17], wg[2], mug[2], sigg[2], wgr[2]
     cdef double complex s1
     with nogil:
         for j in range(n_cells):
@@ -1003,36 +1016,50 @@ def marg_psi_phi_dist_c(double complex[:, ::1] cp, double complex[:, ::1] cn, do
                 use_i0e = 1
                 for k in range(1, mc + 1):
                     if q0[j, mc + k] != 0.0 or q0[j, mc - k] != 0.0 or qpn[j, mc + k] != 0.0 or qpn[j, mc - k] != 0.0 or qnp[j, mc + k] != 0.0 or qnp[j, mc - k] != 0.0: use_i0e = 0; break
-            lbest, ibest = -1e300, 0
-            for i in range(16): _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, _PSI16_S1[i], _PSI16_S2[i], cm_r, cm_i, qc_r, qc_i); ev = _ell_approx_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), &dp, 1) if use_i0e else _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 0, ell_phi, NULL, NULL); scan_all[j, i], lbest, ibest = ev, (ev if ev > lbest else lbest), (i if ev > lbest else ibest)
-            cmax_v[j], ibest_v[j] = lbest, ibest | (16 if use_i0e else 0); g_raw = lbest + lwt[j] if lbest + lwt[j] > g_raw else g_raw
-        p_raw = cmath.fmax(25.0, 0.085 * cmath.fmax(g_raw, 0.0))
-        for j in range(n_cells):
-            if not screen_only and cmax_v[j] + lwt[j] < g_raw - p_raw: continue
-            ibest, use_i0e = (ibest_v[j] & 15), (ibest_v[j] >> 4); yl, ym, yr = scan_all[j, (ibest - 1 + 16) % 16], scan_all[j, ibest], scan_all[j, (ibest + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0; psi_e = (ibest + delta) * (M_PI / 16.0); s1 = cmath.cos(2.0 * psi_e) - 1j * cmath.sin(2.0 * psi_e); _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, s1, s1 * s1, cm_r, cm_i, qc_r, qc_i)
-            ev = _ell_approx_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), &dp, 1) if use_i0e else _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 1, ell_phi, NULL, NULL); cmax_v[j] = ev if ev > cmax_v[j] else cmax_v[j]; g_max = cmax_v[j] + lwt[j] if cmax_v[j] + lwt[j] > g_max else g_max
-        if screen_only:
-            for j in range(n_cells): out_v[j] = cmax_v[j]
-        else:
+            lbest, y_min, kp = -1e300, 1e300, 0
+            for i in range(16):
+                _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, _PSI16_S1[i], _PSI16_S2[i], cm_r, cm_i, qc_r, qc_i); ev = _ell_approx_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), &dp, 1) if use_i0e else _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 1, ell_phi, NULL, NULL)
+                ell_psi[i] = ev; lbest, kp = (ev, i) if ev > lbest else (lbest, kp); y_min = ev if ev < y_min else y_min
+            if screen_only:
+                yl, ym, yr = ell_psi[(kp + 15) % 16], ell_psi[kp], ell_psi[(kp + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0; ev = _eval_psi_max_c((kp + delta) * dpsi, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi); out_v[j] = ev if ev > lbest else lbest; continue
+            b_sum, fb[0] = 0.0, 0.0
+            for i in range(16): pb[i] = cmath.exp(0.5 * (ell_psi[i] + ell_psi[(i + 1) % 16]) - lbest); b_sum += pb[i]
+            for i in range(16): pb[i] /= b_sum; fb[i + 1] = fb[i] + pb[i]
+            fb[16] = 1.0
+            n_g, w_u, w_b = 0, 0.05, 0.95
+            if (lbest - y_min) >= 4.0:
+                i0, i1, v1 = kp, -1, -1e300
+                if use_i0e: i1, v1 = (i0 + 8) % 16, ell_psi[(i0 + 8) % 16]
+                else:
+                    for i in range(16):
+                        if 2 <= ((i - i0 + 16) % 16) <= 14 and ell_psi[i] >= ell_psi[(i + 15) % 16] and ell_psi[i] >= ell_psi[(i + 1) % 16] and ell_psi[i] > v1: v1, i1 = ell_psi[i], i
+                c_idx[0], c_idx[1], nc, bv0 = i0, i1, (2 if i1 >= 0 and v1 >= lbest - cmath.fmax(14.0, 0.08 * cmath.fmax(lbest, 0.0)) else 1), -1e300
+                for ip in range(nc):
+                    i = c_idx[ip]; yl, ym, yr = ell_psi[(i + 15) % 16], ell_psi[i], ell_psi[(i + 1) % 16]; d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.5, cmath.fmax(-0.5, -d1 / d2)) if d2 < -1e-9 else 0.0
+                    xc1, sg1 = (i + delta) * dpsi, (1.30 / cmath.sqrt(cmath.fmax(-d2 / (dpsi * dpsi), 1.0)) if d2 < -1e-9 else 0.25)
+                    for k in range(2):
+                        h1 = (0.35 * dpsi) if k == 0 else cmath.fmin(0.035, cmath.fmax(0.006, 0.7 * sg1))
+                        yl = _eval_psi_max_c(xc1 - h1, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi); ym = _eval_psi_max_c(xc1, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi); yr = _eval_psi_max_c(xc1 + h1, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi)
+                        d2, d1 = yl - 2.0 * ym + yr, 0.5 * (yr - yl); delta = cmath.fmin(0.8, cmath.fmax(-0.8, -d1 / d2)) if d2 < -1e-9 else 0.0; xc1 += delta * h1; sg1 = 1.30 / cmath.sqrt(cmath.fmax(-d2 / (h1 * h1), 1.0)) if d2 < -1e-9 else sg1
+                    mug[ip], sigg[ip], wgr[ip] = cmath.fmod(xc1 + 2.0 * M_PI, M_PI), cmath.fmin(0.45, cmath.fmax(0.005, sg1)), ym + (0.5 * d1 * delta if d2 < -1e-9 else 0.0); bv0 = wgr[ip] if wgr[ip] > bv0 else bv0
+                ws, n_g, w_u, w_b = 0.0, nc, 0.015, 0.085
+                for ip in range(nc): wg[ip] = cmath.exp(wgr[ip] - bv0) * sigg[ip]; ws += wg[ip]
+                for ip in range(nc): wg[ip] = 0.90 * wg[ip] / ws
+            ut, lo, hi = cmath.fmin(1.0 - 1e-12, cmath.fmax(1e-12, u_psi[j])), 0.0, M_PI
+            for it in range(28):
+                mid = 0.5 * (lo + hi); _psi_mix_eval_c(mid, w_u, w_b, fb, pb, n_g, wg, mug, sigg, &cmid, NULL); lo, hi = (lo, mid) if cmid >= ut else (mid, hi)
+            psi_j = 0.5 * (lo + hi); _psi_mix_eval_c(psi_j, w_u, w_b, fb, pb, n_g, wg, mug, sigg, NULL, &pmid); psi_v[j], lq_v[j] = psi_j, cmath.log(cmath.fmax(pmid, 1e-300))
+            ev = _eval_psi_max_c(psi_j, cp, cn, q0, qpn, qnp, j, mc, use_i0e, &dp, ell_phi); cmax_v[j], flag_v[j] = ev, (1 if use_i0e else 0); g_max = (ev + lw_base[j] - lq_v[j]) if (ev + lw_base[j] - lq_v[j]) > g_max else g_max
+        if not screen_only:
             for j in range(n_cells):
-                if cmax_v[j] + lwt[j] < g_max - 16.0: continue
-                use_i0e, m_psi, n_acc, g_thr = (ibest_v[j] >> 4), -1e300, 0, cmath.fmax(cmax_v[j] - 16.0, g_max - lwt[j] - 16.5); np_nodes = _periodic_gl_nodes_c(1, &scan_all[j, 0], cmax_v[j], cm_r, cm_i, qc_r, qc_i, mc, &dp, psi_x, psi_lw)
-                for ip in range(np_nodes):
-                    s1 = cmath.cos(2.0 * psi_x[ip]) - 1j * cmath.sin(2.0 * psi_x[ip]); _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, s1, s1 * s1, cm_r, cm_i, qc_r, qc_i)
-                    if use_i0e:
-                        sh_v, hh_v = cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0)
-                        if _ell_approx_c(sh_v, hh_v, &dp, 1) < g_thr: continue
-                        l_node = _dist_gl_scalar_c(sh_v, hh_v, 1, &dp) + psi_lw[ip]
-                    else:
-                        phi_max = _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 0, ell_phi, NULL, NULL)
-                        if phi_max < g_thr - cmath.fmax(20.0, 0.085 * cmath.fmax(cmax_v[j], 0.0)): continue
-                        nph_nodes = _periodic_gl_nodes_c(0, ell_phi, phi_max, cm_r, cm_i, qc_r, qc_i, mc, &dp, phi_x, phi_lw); n_ph_acc, m_phi = 0, -1e300
-                        for k in range(nph_nodes):
-                            _eval_sh_hh_c(phi_x[k], cm_r, cm_i, qc_r, qc_i, mc, &sh_v, &hh_v); su, hu = sh_v * dref, hh_v * dref * dref; uc = cmath.fmin(umax, cmath.fmax(umin, su / cmath.fmax(hu, 1e-300))); lub = su * uc - 0.5 * hu * uc * uc
-                            if lub < g_thr - log_dmax or (lub - cmath.log(uc)) < g_thr: continue
-                            ev = _dist_gl_scalar_c(sh_v, hh_v, 0, &dp) + phi_lw[k]; phi_vals[n_ph_acc] = ev; n_ph_acc += 1; m_phi = ev if ev > m_phi else m_phi
-                        if n_ph_acc == 0 or m_phi <= -1e290: continue
-                        l_node = _lse_c(phi_vals, n_ph_acc, m_phi) + psi_lw[ip]
-                    cell_vals[n_acc] = l_node; n_acc += 1; m_psi = l_node if l_node > m_psi else m_psi
-                if n_acc > 0 and m_psi > -1e290: out_v[j] = _lse_c(cell_vals, n_acc, m_psi)
-    return out
+                if cmax_v[j] + lw_base[j] - lq_v[j] < g_max - 20.0: continue
+                use_i0e, psi_j = flag_v[j], psi_v[j]; s1 = cmath.cos(2.0 * psi_j) - 1j * cmath.sin(2.0 * psi_j); _rot_psi_s1_c(cp, cn, q0, qpn, qnp, j, mc, use_i0e, s1, s1 * s1, cm_r, cm_i, qc_r, qc_i)
+                if use_i0e: out_v[j] = _dist_gl_scalar_c(cmath.hypot(cm_r[2], cm_i[2]), cmath.fmax(qc_r[0], 0.0), 1, &dp)
+                else:
+                    g_thr = cmath.fmax(cmax_v[j] - 18.0, g_max - (lw_base[j] - lq_v[j]) - 20.0); phi_max = _scan_max_phi_c(cm_r, cm_i, qc_r, qc_i, mc, &dp, 1, 1, ell_phi, NULL, NULL); nph_nodes = _periodic_gl_nodes_c(0, ell_phi, phi_max, cm_r, cm_i, qc_r, qc_i, mc, &dp, phi_x, phi_lw); n_ph_acc, m_phi = 0, -1e300
+                    for k in range(nph_nodes):
+                        _eval_sh_hh_c(phi_x[k], cm_r, cm_i, qc_r, qc_i, mc, &sh_v, &hh_v); su, hu = sh_v * dref, hh_v * dref * dref; uc = cmath.fmin(umax, cmath.fmax(umin, su / cmath.fmax(hu, 1e-300))); lub = su * uc - 0.5 * hu * uc * uc
+                        if lub < g_thr - log_dmax or (lub - cmath.log(uc)) < g_thr: continue
+                        ev = _dist_gl_scalar_c(sh_v, hh_v, 0, &dp) + phi_lw[k]; phi_vals[n_ph_acc] = ev; n_ph_acc += 1; m_phi = ev if ev > m_phi else m_phi
+                    if n_ph_acc > 0 and m_phi > -1e290: out_v[j] = _lse_c(phi_vals, n_ph_acc, m_phi)
+    return out if screen_only else (out, psi_arr, lq_arr)

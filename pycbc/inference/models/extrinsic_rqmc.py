@@ -18,20 +18,18 @@ import math
 from types import SimpleNamespace as ExtrinsicEvaluationCache
 
 import numpy as np
-from scipy.special import logsumexp, ndtr, ndtri, roots_legendre
+from scipy.special import logsumexp, ndtr, ndtri
 from scipy.stats import qmc
 
 import pycbc.inference.models.marg_fast as mf
 from pycbc.constants import C_SI
 from pycbc.detector import Detector
-from pycbc.inference.models.relbin_cpu import marg_psi_phi_dist_c
+from pycbc.inference.models.relbin_cpu import sample_psi_marg_phi_dist_c
 from pycbc.inference.models.tools import _patterns
 from pycbc.waveform.waveform_modes import j_to_source_frame
 
-_GL4_X, _GL4_W = roots_legendre(4)
-_M10_X, _M10_W = np.linspace(-0.9, 0.9, 10), np.full(10, 0.2)
 _BR8 = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], np.uint8)
-_TH_11 = np.arccos(_CTH_11 := np.linspace(-0.98, 0.98, 11))
+_TH_15 = np.arccos(_CTH_15 := np.linspace(-0.99, 0.99, 15))
 
 
 def _bitrev32(a):
@@ -41,7 +39,7 @@ def _bitrev32(a):
 
 def _tn(val, mu, sig, lo=-1.0, hi=1.0, kind=0):
     fa, fb = ndtr((lo - mu) / sig), ndtr((hi - mu) / sig)
-    zn = max(float(fb - fa), 1e-300)
+    zn = np.maximum(fb - fa, 1e-300)
     if kind == 2:
         u = np.clip(fa + np.clip(val, 1e-12, 1.0 - 1e-12) * zn, 1e-15, 1.0 - 1e-15)
         return np.clip(mu + sig * ndtri(u), lo, hi)
@@ -73,6 +71,12 @@ def _sample_cdf(cdf, w, u):
     i = np.clip(np.searchsorted(cdf, u), 0, len(w) - 1)
     clo = np.where(i > 0, cdf[np.maximum(i - 1, 0)], 0.0)
     return i, np.clip((u - clo) / w[i], 0.0, 1.0)
+
+
+def _tangent(nr):
+    e1 = np.cross([0, 0, 1] if abs(nr[2]) < 0.9 else [1, 0, 0], nr)
+    e1 /= np.linalg.norm(e1)
+    return e1, np.cross(nr, e1)
 
 
 def _norm_choice(lw, n, rng):
@@ -115,8 +119,8 @@ class JointExtrinsicMarginalizer:
                 return tuple(map(float, kw[k]))
             if hasattr(pr := prs.get(key), "bounds"):
                 return tuple(map(float, pr.bounds[key]))
-            if key == "polarization" and key in sp:
-                return (float(sp[key]) - 1e-6, float(sp[key]) + 1e-6)
+            if key == "polarization" and (v := sp.get(key)) is not None:
+                return (float(v) - 1e-6, float(v) + 1e-6)
             return df
 
         pi = math.pi
@@ -126,8 +130,7 @@ class JointExtrinsicMarginalizer:
         i0, i1 = _b("inclination", "incl_bounds", (0.0, pi))
         self.cos_incl_min, self.cos_incl_max = math.cos(i1), math.cos(i0)
         p0, p1 = _b("polarization", "pol_bounds", (0.0, pi))
-        self.pol_period = p1 - p0
-        self.n_rqmc, self.n_tc = int(kw.get("n_rqmc", 64)), int(kw.get("n_tc", 10))
+        self.pol_period, self.n_rqmc = p1 - p0, int(kw.get("n_rqmc", 64))
         self.defensive_frac = float(kw.get("defensive_frac", 0.06))
         self.tail_snr_threshold = th_s = float(kw.get("tail_snr_threshold", 10.0))
         self._rng = np.random.default_rng(kw.get("seed"))
@@ -150,8 +153,8 @@ class JointExtrinsicMarginalizer:
         if not is_pl:
             ln_d0 = math.log(max(self.dmin, 1e-12))
             l1 = math.log(max(self.dmax, self.dmin * 1.01))
-            pts = np.exp(np.linspace(ln_d0, l1, 1024))
-            lp_tab = np.ascontiguousarray(self._dist_logpdf(pts), float)
+            tab = np.exp(np.linspace(ln_d0, l1, 1024))
+            lp_tab = np.ascontiguousarray(self._dist_logpdf(tab), float)
             inv_dln = 1023.0 / max(l1 - ln_d0, 1e-12)
         if getattr(rb, "dist_locs", None) is None:
             dlg = np.linspace(self.dmin, self.dmax, 512)
@@ -164,11 +167,12 @@ class JointExtrinsicMarginalizer:
         self._mc1 = (mp and rb.is_aligned_single_stream, is_pl, ln0, alpha, lp_tab)
         self._mc2 = (ln_d0, inv_dln)
         self.dets = {i: Detector(i, reference_time=self.tc_center) for i in self.ifos}
-        self.gmst = float(next(iter(self.dets.values())).gmst_estimate(self.tc_center))
+        d0 = next(iter(self.dets.values()))
+        self.gmst = float(d0.gmst_estimate(self.tc_center))
         self.loc = {i: np.asarray(self.dets[i].location, float) for i in self.ifos}
         self._geom_cache, self._max_q_m = {}, rb._max_q_m
         me = max(1, math.ceil(math.log2(max(self.n_rqmc, 2))))
-        ub = qmc.Sobol(d=3, scramble=False).random_base2(me)[: self.n_rqmc]
+        ub = qmc.Sobol(d=5, scramble=False).random_base2(me)[: self.n_rqmc]
         self._sobol_rev = _bitrev32((ub * 4294967296.0).astype(np.uint32))
         self._cond_active, self._cond_sig_c = False, 0.45
         self._cond_mu_int = self._cond_mu_ext = self._cond_b = self._d1_sky = None
@@ -179,8 +183,8 @@ class JointExtrinsicMarginalizer:
 
     def _next_sobol(self):
         rng, two, one = self._rng, np.uint32(2), np.uint32(1)
-        s = rng.integers(0, 2**32, size=(1, 3), dtype=np.uint32)
-        m1, m2 = rng.integers(0, 2**31, size=(2, 1, 3), dtype=np.uint32) * two + one
+        s = rng.integers(0, 2**32, size=(1, 5), dtype=np.uint32)
+        m1, m2 = rng.integers(0, 2**31, size=(2, 1, 5), dtype=np.uint32) * two + one
         with np.errstate(over="ignore"):
             x = self._sobol_rev + s
             for sh, m in ((5, m1), (11, m2)):
@@ -224,26 +228,41 @@ class JointExtrinsicMarginalizer:
         mu = self._cond_mu_ext + self._cond_b @ (zi - self._cond_mu_int)
         return float(np.clip(mu[0], -0.995, 0.995)), self._cond_sig_c
 
-    def _marg_c(self, cp, cn, q0, qpn, qnp, lwt, scr=0):
+    def _marg_c(self, cp, cn, q0, qpn, qnp, u_psi, lw_b, scr=0):
         ca = [np.ascontiguousarray(a, complex) for a in (cp, cn, q0, qpn, qnp)]
-        lw = np.ascontiguousarray(lwt, float)
-        args = (*ca, lw, *self._mc0, *self._mc1, *self._mc2, int(scr))
-        return marg_psi_phi_dist_c(*args)
+        up, lw = np.ascontiguousarray(u_psi, float), np.ascontiguousarray(lw_b, float)
+        args = (*ca, up, lw, *self._mc0, *self._mc1, *self._mc2, int(scr))
+        return sample_psi_marg_phi_dist_c(*args)
 
-    def _quad_peak(self, vec, t_arr, dt_step, floor_r2=0.5):
-        ip = int(np.argmax(vec))
-        tp, r2, stc = float(t_arr[ip]), max(float(vec[ip]), floor_r2), 0.005
-        if 0 < ip < len(vec) - 1:
-            ym, y0, yp = float(vec[ip - 1]), float(vec[ip]), float(vec[ip + 1])
-            if (d2 := ym - 2.0 * y0 + yp) < -1e-12:
-                tp += max(-0.5, min(0.5, 0.5 * (ym - yp) / d2)) * dt_step
-                r2 = max(r2, y0 - 0.125 * ((ym - yp) ** 2) / d2)
-            if (curv := max(-d2 / (dt_step * dt_step), 0.0)) > 1e-6:
-                stc = 1.0 / math.sqrt(max(0.5 * curv, 1e-6))
-        sb = 1.0 / (2.0 * math.pi * max(self.rb._f_het, 40.0) * math.sqrt(r2))
-        return ip, tp, r2, min(0.015, max(2e-5, min(stc, 2.5 * sb)))
+    def _screen_marg(self, st, th, wt, z_4d):
+        c, cn, q0, qpn, qnp = self.rb.harmonics_from_z(st, th, wt, z_4d, True)
+        z0 = np.zeros(len(th))
+        return self._marg_c(c[:, 0], cn[:, 0], q0, qpn, qnp, np.empty(1), z0, 1)
 
-    def _draw_sky_d3(self, u0, u1, order, t_pk, sig_t, r2pk, f_obs, r2_tot, muc):
+    def _refine_sky_nr(self, nr, ev, vec, st, t_pk, sig_t, r2pk, muc):
+        ep, mv = self.rb.data_epochs, 0.7 if muc is None else muc
+        th5, la = np.full(5, math.acos(float(np.clip(mv, -0.99, 0.99)))), np.linalg
+        e1, e2 = _tangent(nr)
+        hs, sh = np.clip(1.6 * np.sqrt(ev), 0.001, 0.05), np.zeros(2)
+        v0, v1 = hs[0] * vec[:, 0], hs[1] * vec[:, 1]
+        dv = ((0, 0), v0, -v0, v1, -v1)
+        n5 = np.column_stack(
+            [(x := nr + d[0] * e1 + d[1] * e2) / la.norm(x) for d in dv]
+        )
+        wt5, dt5 = self._wt(n5)
+        tc5 = self._tc_center_width(dt5, t_pk, sig_t, r2pk)[0]
+        td5 = {i: tc5 + dt5[i] - ep[i] for i in self.ifos}
+        z5 = self.rb.eval_z_at_times(st, td5)[:, :, None, :]
+        e5 = self._screen_marg(st, th5, wt5, z5)
+        for ax, (ip, im) in enumerate(((1, 2), (3, 4))):
+            if (d2a := float(e5[ip] - 2 * e5[0] + e5[im])) < -1e-6:
+                dl = max(-1.5, min(1.5, -0.5 * float(e5[ip] - e5[im]) / d2a))
+                sh += (dl * hs[ax]) * vec[:, ax]
+                ev[ax] = np.clip(1.05 * hs[ax] ** 2 / -d2a, 0.0007**2, 0.75**2)
+        nr = (x := nr + sh[0] * e1 + sh[1] * e2) / la.norm(x)
+        return nr, *_tangent(nr), ev
+
+    def _draw_sky_d3(self, u0, u1, order, t_pk, sig_t, r2pk, f_obs, r2_tot, muc, st=0):
         la, ep, m_pts = np.linalg, self.rb.data_epochs, len(u0)
         wd, fh, eps = min(self.defensive_frac, 0.04), max(self.rb._f_het, 40.0), 1e-3
         if (k := tuple(order[:3])) not in self._geom_cache:
@@ -258,38 +277,38 @@ class JointExtrinsicMarginalizer:
             np_v = np_v * (0.9998 / npn)
         np_p = math.sqrt(max(1.0 - float(np.dot(np_v, np_v)), 1e-6))
         nrs = [nr / la.norm(nr) for nr in (np_v + np_p * e3, np_v - np_p * e3)]
-        cb = 1.5 / (2.0 * math.pi * fh)
-        inv_s = [
-            1 / max(2e-5, min(sig_t[d], cb / math.sqrt(r2pk[d]))) for d in self.ifos
-        ]
-        ws = np.array(inv_s) ** 2
+        cb = 1.05 / (2.0 * math.pi * fh)
+        si = [max(1.5e-5, min(sig_t[d], cb / math.sqrt(r2pk[d]))) for d in self.ifos]
+        ws = (1.0 / np.array(si)) ** 2
         loc_m, wsum = np.array([self.loc[d] for d in self.ifos]), float(np.sum(ws))
         fo_a = np.maximum([f_obs[d] for d in self.ifos], 0.05)[:, None]
-        ja_c, regs = 0.08 + 0.25 * (muc * muc if muc is not None else 0.85), []
-        for nr in nrs:
-            e1 = np.cross([0, 0, 1] if abs(nr[2]) < 0.9 else [1, 0, 0], nr)
-            e1 /= la.norm(e1)
-            e2 = np.cross(nr, e1)
+        wtr, dtr = self._wt(np.column_stack(nrs))
+        pwr0 = np.maximum(4.0 * np.real(wtr * np.conj(wtr)), 1e-8)
+        pt0 = np.sum(pwr0, axis=0)
+        ant = 1.5 * np.log(np.maximum(pt0, 1e-8))
+        ant -= 0.15 * r2_tot * np.sum(((pwr0 / pt0[None] - fo_a) ** 2) / fo_a, axis=0)
+        for d in order[3:]:
+            dto = (t_pk[d0] + ep[d0]) - (t_pk[d] + ep[d])
+            ant -= 0.5 * ((dtr[d0] - dtr[d] - dto) / sig_t[d]) ** 2
+        ibest, regs = int(np.argmax(ant)), []
+        ja_c = 0.08 + 0.25 * (muc**2 if muc is not None else 0.85)
+        for ir, nr in enumerate(nrs):
+            e1, e2 = _tangent(nr)
             gs = (np.vstack((e1, e2)) @ loc_m.T) / C_SI
             dg = gs - ((gs @ ws) / wsum)[:, None]
             n3 = np.column_stack((nr, nr + eps * e1, nr + eps * e2))
-            wt3, _ = self._wt(n3 / la.norm(n3, axis=0, keepdims=True))
+            wt3 = self._wt(n3 / la.norm(n3, axis=0, keepdims=True))[0]
             pwr = np.real(wt3 * np.conj(wt3))
             fr = pwr / np.maximum(np.sum(pwr, axis=0, keepdims=True), 1e-12)
             ga = (fr[:, 1:] - fr[:, :1]) / eps
             ja = (ja_c * r2_tot) * ga.T @ (ga / fo_a)
-            ev, vec = la.eigh(1.30 * la.inv((dg * ws) @ dg.T + ja + 1.5 * np.eye(2)))
-            ev = np.clip(ev, 0.0035**2, 0.75**2)
+            ev, vec = la.eigh(1.05 * la.inv((dg * ws) @ dg.T + ja + 1.5 * np.eye(2)))
+            ev = np.clip(ev, 0.0007**2, 0.75**2)
+            if ir == ibest and st and not st.is_aligned_single_stream and r2_tot > 800:
+                a_r = (nr, ev, vec, st, t_pk, sig_t, r2pk, muc)
+                nr, e1, e2, ev = self._refine_sky_nr(*a_r)
             sr, ld = (vec * ev) @ vec.T, float(np.log(ev).sum())
             regs.append((nr, e1, e2, la.cholesky(sr), la.inv(sr), ld))
-        wtr, dtr = self._wt(np.column_stack(nrs))
-        pwr = np.maximum(4.0 * np.real(wtr * np.conj(wtr)), 1e-8)
-        pt = np.sum(pwr, axis=0)
-        ant = 1.5 * np.log(np.maximum(pt, 1e-8))
-        ant -= 0.15 * r2_tot * np.sum(((pwr / pt[None] - fo_a) ** 2) / fo_a, axis=0)
-        for d in order[3:]:
-            dto = (t_pk[d0] + ep[d0]) - (t_pk[d] + ep[d])
-            ant -= 0.5 * ((dtr[d0] - dtr[d] - dto) / sig_t[d]) ** 2
         pr = np.clip(np.exp(np.clip(ant - float(np.max(ant)), -12.0, 0.0)), 0.0, 1.0)
         pr = np.clip(pr / np.sum(pr), 0.015, 0.985)
         wc = np.array([pr[0] * (1.0 - wd), pr[1] * (1.0 - wd), wd])
@@ -298,7 +317,7 @@ class JointExtrinsicMarginalizer:
         for mk, ir, uo in ((m0, 0, 0.0), (m1, 1, wc[0])):
             if np.any(mk):
                 uu = np.clip((u0[mk] - uo) / wc[ir], 1e-12, 1.0 - 1e-12)
-                rad, ang = np.sqrt(5.0 * (uu**-0.4 - 1.0)), (2.0 * math.pi) * u1[mk]
+                rad, ang = np.sqrt(8.0 * (uu**-0.25 - 1.0)), (2.0 * math.pi) * u1[mk]
                 ca = rad[:, None] * np.column_stack((np.cos(ang), np.sin(ang)))
                 nh[:, mk] = _stereo(ca @ regs[ir][3].T, *regs[ir][:3], False)
         if np.any(m2 := ~(m0 | m1)):
@@ -308,9 +327,9 @@ class JointExtrinsicMarginalizer:
             yr, lj = _stereo(nh, *regs[ir][:3], True)
             qd = np.sum((yr @ regs[ir][4]) * yr, axis=1)
             c0 = math.log(wc[ir] / (2.0 * math.pi)) - 0.5 * regs[ir][5]
-            lp[ir] = c0 - 3.5 * np.log1p(0.2 * qd) + lj
+            lp[ir] = c0 - 5.0 * np.log1p(0.125 * qd) + lj
         lp[2] = math.log(wc[2] / (4.0 * math.pi))
-        return nh, logsumexp(lp, axis=0), regs[int(np.argmax(ant))][0]
+        return nh, logsumexp(lp, axis=0), regs[ibest][0]
 
     def _draw_sky_d2(self, u0, u1, order, t_pk, sig_t, r2pk, st, _muc):
         wd, ep, m_pts = self.defensive_frac, self.rb.data_epochs, len(u0)
@@ -328,27 +347,27 @@ class JointExtrinsicMarginalizer:
         sc = min(0.25, max(0.005, 1.25 * math.hypot(s0, s1) / tmax))
         sw, naz, daz = min(0.45, max(0.06, 3.5 * sc)), 48, 2.0 * math.pi / 48.0
         azc, sr = (np.arange(naz, dtype=float) + 0.5) * daz, math.sqrt(1.0 - mus * mus)
-        cs, sn = np.cos(azc) * uv[:, None], np.sin(azc) * vv[:, None]
-        nrng = mus * dh[:, None] + sr * (cs + sn)
+        az_b = np.cos(azc) * uv[:, None] + np.sin(azc) * vv[:, None]
+        nrng = mus * dh[:, None] + sr * az_b
         zr = self.rb.eval_z_at_times(st, {d: np.array([[t_pk[d]]]) for d in self.ifos})
         zr3 = np.broadcast_to(zr, (self.n_ifo, 2 * naz, 1, self.rb.n_streams))
         wtr = np.tile(self._wt(nrng)[0], (1, 2))
         th3 = np.repeat(np.arccos([-0.65, 0.65]), naz)
-        cr, cnr, q0r, qpnr, qnpr = self.rb.harmonics_from_z(st, th3, wtr, zr3)
-        coh = self._marg_c(cr[:, 0], cnr[:, 0], q0r, qpnr, qnpr, np.zeros(2 * naz), 1)
-        ant = 0.85 * logsumexp(coh.reshape(2, naz), axis=0)
+        scr_d2 = self._screen_marg(st, th3, wtr, zr3).reshape(2, naz)
+        ant = 0.85 * logsumexp(scr_d2, axis=0)
         ea, wdf = np.exp(np.clip(ant - float(np.max(ant)), -12.0, 0.0)), max(wd, 0.08)
         waz = (1.0 - wdf) * (ea / np.sum(ea)) + wdf / naz
-        caz = np.cumsum(waz)
-        wc, nh, mc = 0.85 * (1.0 - wd), np.empty((3, m_pts), float), u0 < (1.0 - wd)
+        caz, wc = np.cumsum(waz), 0.85 * (1.0 - wd)
+        nh, mc = np.empty((3, m_pts), float), u0 < (1.0 - wd)
         if np.any(mc):
-            um = u0[mc]
-            m1, swc = _tn(um / wc, mus, sc, -1, 1, 2), 1.0 - wd - wc
-            mv = np.where(um < wc, m1, _tn((um - wc) / swc, mus, sw, -1, 1, 2))
+            um, swc = u0[mc], 1.0 - wd - wc
+            m1 = _tn(um / wc, mus, sc, -1, 1, 2)
+            m2 = _tn((um - wc) / swc, mus, sw, -1, 1, 2)
+            mv = np.where(um < wc, m1, m2)
             bi, df = _sample_cdf(caz, waz, np.clip(u1[mc], 0.0, 1.0 - 1e-12))
             azv, stv = (bi + df) * daz, np.sqrt(np.maximum(1.0 - mv * mv, 0.0))
-            azb = np.cos(azv) * uv[:, None] + np.sin(azv) * vv[:, None]
-            nh[:, mc] = mv * dh[:, None] + stv * azb
+            ab = np.cos(azv) * uv[:, None] + np.sin(azv) * vv[:, None]
+            nh[:, mc] = mv * dh[:, None] + stv * ab
         if np.any(~mc):
             nh[:, ~mc] = _iso_nhat((u0[~mc] - (1.0 - wd)) / wd, u1[~mc])
         mua, phi_az = np.clip(dh @ nh, -1.0, 1.0), np.arctan2(vv @ nh, uv @ nh)
@@ -359,71 +378,61 @@ class JointExtrinsicMarginalizer:
 
     def _scan_costh_mix(self, st, nh_pk, t_pk, wd):
         z1 = self.rb.eval_z_at_times(st, {d: np.array([[t_pk[d]]]) for d in self.ifos})
-        z11 = np.broadcast_to(z1, (self.n_ifo, 11, 1, self.rb.n_streams))
-        w11_a = np.broadcast_to(self._wt(nh_pk[:, None])[0], (self.n_ifo, 11))
-        c11, cn11, q0, qpn, qnp = self.rb.harmonics_from_z(st, _TH_11, w11_a, z11)
-        ell = self._marg_c(c11[:, 0], cn11[:, 0], q0, qpn, qnp, np.zeros(11))
-        w11 = np.exp(ell - float(np.max(ell)))
-        w11 /= max(float(np.sum(w11)), 1e-300)
-        pos = _CTH_11 >= 0.0
-        pw, nw = float(np.sum(w11[pos])), float(np.sum(w11[~pos]))
-        if pw > 0.15 and nw > 0.15:
+        z15 = np.broadcast_to(z1, (self.n_ifo, 15, 1, self.rb.n_streams))
+        w15_a = np.broadcast_to(self._wt(nh_pk[:, None])[0], (self.n_ifo, 15))
+        ell = self._screen_marg(st, _TH_15, w15_a, z15)
+        w15 = np.exp(ell - float(np.max(ell)))
+        w15 /= max(float(np.sum(w15)), 1e-300)
+        pos = _CTH_15 >= 0.0
+        pw, nw = float(np.sum(w15[pos])), float(np.sum(w15[~pos]))
+        if pw > 0.12 and nw > 0.12:
             ms, ss = [], []
             for mk, wt in ((pos, pw), (~pos, nw)):
-                ms.append(m := float(np.sum(w11[mk] * _CTH_11[mk]) / wt))
-                v = float(np.sum(w11[mk] * (_CTH_11[mk] - m) ** 2) / wt)
-                ss.append(min(0.65, max(0.12, 1.4 * math.sqrt(v))))
+                ms.append(m := float(np.sum(w15[mk] * _CTH_15[mk]) / wt))
+                v = float(np.sum(w15[mk] * (_CTH_15[mk] - m) ** 2) / wt)
+                ss.append(min(0.65, max(0.08, 1.4 * math.sqrt(v))))
             return ((1 - wd) * pw, (1 - wd) * nw), tuple(ms), tuple(ss), wd
-        mu = float(np.sum(w11 * _CTH_11))
-        sig = max(0.06, 1.5 * math.sqrt(float(np.sum(w11 * (_CTH_11 - mu) ** 2))))
-        s_hi = min(0.65, max(0.22, 3.0 * sig))
-        return (1.0 - wd - 0.05, 0.05), (mu, mu), (min(0.65, sig), s_hi), wd
+        ic, dc = min(max(int(np.argmax(ell)), 1), 13), float(_CTH_15[1] - _CTH_15[0])
+        d2 = float(ell[ic - 1] - 2 * ell[ic] + ell[ic + 1])
+        d1 = float(0.5 * (ell[ic + 1] - ell[ic - 1]))
+        mu = float(np.sum(w15 * _CTH_15))
+        sig = max(0.04, 1.5 * math.sqrt(float(np.sum(w15 * (_CTH_15 - mu) ** 2))))
+        if d2 < -1e-6:
+            mu = float(np.clip(_CTH_15[ic] - (d1 / d2) * dc, -0.995, 0.995))
+            sig = min(0.65, max(0.035, 1.35 / math.sqrt(-d2 / (dc * dc))))
+        sw = min(0.65, max(0.20, 3.0 * sig))
+        return (1.0 - wd - 0.08, 0.08), (mu, mu), (min(0.65, sig), sw), wd
 
-    def _draw_3d_extrinsics(self, t_grid, snr_sq, z_int=None, state=None):
-        u, ipk, tpk, st, r2p = self._next_sobol(), {}, {}, {}, {}
-        u0, u1, u2, dtg = u[:, 0], u[:, 1], u[:, 2], self.rb.dt_g
-        for d in self.ifos:
-            ipk[d], tpk[d], r2p[d], st[d] = self._quad_peak(snr_sq[d], t_grid, dtg)
+    def _draw_3d_extrinsics(self, u, tpk, st, r2p, z_int=None, state=None):
+        u0, u1, u2 = u[:, 0], u[:, 1], u[:, 2]
         cmin, cmax = self.cos_incl_min, self.cos_incl_max
         vol = (self.ra_max - self.ra_min) * (self.sin_dec_max - self.sin_dec_min)
         if sum(r2p.values()) < 4.0:
             nh, cth = _iso_nhat(u0, u1), cmin + u2 * (cmax - cmin)
             lq3 = np.full(len(u0), -math.log(4.0 * math.pi * (cmax - cmin)), float)
         else:
-            hm = not state.is_aligned_single_stream or self.rb.n_active_modes > 1
-            if state is not None and hm:
-                offs, qp = np.arange(-18, 19, dtype=float) * 2e-4, self._quad_peak
-                tl = {d: (t_grid[ipk[d]] + offs)[None] for d in self.ifos}
-                z_loc = self.rb.eval_z_at_times(state, tl)
-                for k, d in enumerate(self.ifos):
-                    ev2, v2 = np.linalg.eigh(state.m_stack[k])
-                    ok2 = ev2 > 1e-4 * max(float(np.max(ev2)), 1e-30)
-                    inv2 = np.where(ok2, 1.0 / np.maximum(ev2, 1e-12), 0.0)
-                    p2 = z_loc[k, 0] @ np.conj(v2)
-                    q2 = np.sum(np.real(p2 * np.conj(p2)) * inv2[None], axis=1)
-                    _, tpk[d], r2p[d], st[d] = qp(q2, tl[d][0], 2e-4, r2p[d])
             order = sorted(self.ifos, key=lambda d: -r2p[d])
             r2_tot = max(sum(r2p.values()), 1.0)
             f_obs = {d: r2p[d] / r2_tot for d in self.ifos}
             muc, sigc = self._predict_cos_th(z_int)
             args = (u0, u1, order, tpk, st, r2p)
             if self.n_ifo >= 3:
-                nh, lq_sky, nh_pk = self._draw_sky_d3(*args, f_obs, r2_tot, muc)
+                nh, lq_sky, nh_pk = self._draw_sky_d3(*args, f_obs, r2_tot, muc, state)
             elif self.n_ifo == 2:
                 nh, lq_sky, nh_pk = self._draw_sky_d2(*args, state, muc)
             else:
                 if self._d1_sky is None:
                     re = np.linspace(self.ra_min, self.ra_max, 17)
                     se = np.linspace(self.sin_dec_min, self.sin_dec_max, 17)
-                    xm, ym = 0.5 * (re[:-1] + re[1:]), 0.5 * (se[:-1] + se[1:])
-                    rr, ss = np.meshgrid(xm, ym, indexing="ij")
+                    rm, sm = 0.5 * (re[:-1] + re[1:]), 0.5 * (se[:-1] + se[1:])
+                    rr, ss = np.meshgrid(rm, sm, indexing="ij")
                     df = np.arcsin(np.clip(ss.ravel(), -1.0, 1.0))
                     ln, cd = rr.ravel() - self.gmst, np.cos(df)
                     nd = np.array([cd * np.cos(ln), cd * np.sin(ln), np.sin(df)])
                     r3, wd1 = np.abs(self._wt(nd)[0][0]) ** 3, self.defensive_frac
                     w = (1.0 - wd1) * (r3 / np.sum(r3)) + wd1 / 256.0
-                    c = np.cumsum(w)
-                    self._d1_sky = (re, se, w, c, (re[1] - re[0]) * (se[1] - se[0]))
+                    ar = (re[1] - re[0]) * (se[1] - se[0])
+                    self._d1_sky = (re, se, w, np.cumsum(w), ar)
                 re, se, w1, c1, ar = self._d1_sky
                 pi, fx = _sample_cdf(c1, w1, u0)
                 fy, ir, isd = np.clip(u1, 0.0, 1.0), pi // 16, pi % 16
@@ -445,7 +454,7 @@ class JointExtrinsicMarginalizer:
         ok_b = (ra >= self.ra_min) & (ra <= self.ra_max)
         ok_b &= (dec >= self.dec_min) & (dec <= self.dec_max)
         lpi3 = np.where(ok_b, -math.log(vol * (cmax - cmin)), -np.inf)
-        return ra, dec, nh, cth, lpi3, lq3, tpk, st, r2p
+        return ra, dec, nh, cth, lpi3, lq3
 
     def _tc_center_width(self, dte, t_pk, sig_t, r2pk):
         ep, num, den = self.rb.data_epochs, np.zeros(len(next(iter(dte.values())))), 0.0
@@ -456,63 +465,36 @@ class JointExtrinsicMarginalizer:
         si = max(sum(1.0 / (sig_t[d] ** 2) for d in self.ifos), 1.0)
         return tc_s, 1.0 / math.sqrt(si)
 
-    def _build_tc_quad(self, tc_s, sn, rho_net):
-        use_t, npk = rho_net < 14.0, max(4, self.n_tc)
-        wh = min(0.5 * self.tc_span, max((12.0 if use_t else 4.8) * sn, 0.0002))
-        ta, tb = np.maximum(self.tc_min, tc_s - wh), np.minimum(self.tc_max, tc_s + wh)
-        ta = np.where(tb - ta < 1e-4, np.maximum(self.tc_min, tb - 1e-4), ta)
-        xp = _M10_X if npk == 10 else np.linspace(-1 + 1 / npk, 1 - 1 / npk, npk)
-        wp = _M10_W if npk == 10 else np.full(npk, 2.0 / npk)
-        ntc = npk + (8 if use_t else 0)
-        tcn, wtc = np.empty((len(tc_s), ntc), float), np.zeros((len(tc_s), ntc), float)
-        segs = [(ta, tb, 0, npk, xp, wp)]
-        if use_t:
-            segs.append((self.tc_min, ta, npk, npk + 4, _GL4_X, _GL4_W))
-            segs.append((tb, self.tc_max, npk + 4, npk + 8, _GL4_X, _GL4_W))
-        for a, b, s0, s1, gx, gw in segs:
-            h = 0.5 * (b - a)
-            tcn[:, s0:s1] = 0.5 * (a + b)[:, None] + h[:, None] * gx
-            wtc[:, s0:s1] = (h[:, None] * gw) / self.tc_span
-        return tcn, np.where(wtc > 0.0, np.log(np.maximum(wtc, 1e-300)), -np.inf)
-
     def marginalize(self, params, z_int=None, return_cache=False):
-        """Evaluate joint 7D marginalized log-likelihood ratio."""
+        """Evaluate joint 7D marginalized log-likelihood ratio via 5D RQMC."""
         st, ep = self.rb.prepare_intrinsic(params), self.rb.data_epochs
+        u = self._next_sobol()
         t0, t1 = self.tc_min - 0.045 - max(ep.values()), self.tc_max + 0.045
-        tg, s2, _ = self.rb.dominant_snr_series(st, t0, t1 - min(ep.values()))
-        res = self._draw_3d_extrinsics(tg, s2, z_int, st)
-        ra, dec, nh, cth, lpi3, lq3, tpk, sigt, r2pk = res
+        tpk, sigt, r2pk = self.rb.dominant_snr_peaks(st, t0, t1 - min(ep.values()))
+        args = (u, tpk, sigt, r2pk)
+        ra, dec, nh, cth, lpi3, lq3 = self._draw_3d_extrinsics(*args, z_int, st)
         m_pts, (wt, dte) = len(ra), self._wt(nh)
         tc_s, sn = self._tc_center_width(dte, tpk, sigt, r2pk)
+        if (rho_net := math.sqrt(sum(r2pk.values()))) < 2.0:
+            tc_j = self.tc_min + u[:, 3] * self.tc_span
+            lq_tc = np.full(m_pts, -math.log(self.tc_span), float)
+        else:
+            w_t = 0.05 if rho_net < 14.0 else 0.015
+            sig_t = max(1.25 * sn, 3e-5)
+            ka = (u[:, 3], (1.0 - w_t,), (tc_s,), (sig_t,), w_t)
+            tc_j, lq_tc = _mix_sample_logp(*ka, self.tc_min, self.tc_max)
         th = np.arccos(np.clip(cth, -1.0, 1.0))
-        tpk_d = {i: tc_s[:, None] + dte[i][:, None] - ep[i] for i in self.ifos}
-        z_pk = self.rb.eval_z_at_times(st, tpk_d)
-        cp_p, cn_p, q0m, qpnm, qnpm = self.rb.harmonics_from_z(st, th, wt, z_pk, True)
-        lb_sky = self._marg_c(
-            cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, np.zeros(m_pts), 1
-        )
-        ub = lb_sky + (lws := np.where(np.isfinite(lpi3), lpi3 - lq3, -np.inf))
-        surv = np.flatnonzero(np.isfinite(ub) & (ub >= float(np.max(ub)) - 17.0))
-        lsky, cp_s, cn_s, tcn, lwtc = np.full(m_pts, -np.inf), None, None, None, None
-        if len(surv) > 0:
-            rn_s = math.sqrt(sum(r2pk.values()))
-            tcn, lwtc = self._build_tc_quad(tc_s[surv], sn, rn_s)
-            m_s, ntc = tcn.shape
-            if np.max(np.abs((dt_off := tcn - tc_s[surv, None]) - dt_off[:1])) < 1e-12:
-                td = {i: tc_s[surv] + dte[i][surv] - ep[i] for i in self.ifos}
-                z_s = self.rb.eval_z_tc_grid(st, td, dt_off[0])
-            else:
-                td = {i: tcn + dte[i][surv, None] - ep[i] for i in self.ifos}
-                z_s = self.rb.eval_z_at_times(st, td)
-            hz_args = (st, th[surv], wt[:, surv], z_s, False)
-            cp_s, cn_s, _, _, _ = self.rb.harmonics_from_z(*hz_args)
-            nq, sh = q0m.shape[1], (m_s, ntc, q0m.shape[1])
-            qs = (q0m, qpnm, qnpm)
-            qb = [np.broadcast_to(a[surv, None], sh).reshape(-1, nq) for a in qs]
-            lw_f = (lws[surv, None] + lwtc).ravel()
-            ll_f = self._marg_c(cp_s.reshape(-1, 5), cn_s.reshape(-1, 5), *qb, lw_f)
-            lsky[surv] = logsumexp(ll_f.reshape(m_s, ntc) + lwtc, axis=1)
-        lt = lsky + lws
+        td = {i: tc_j + dte[i] - ep[i] for i in self.ifos}
+        z_all = self.rb.eval_z_at_times(st, td)
+        hm_res = self.rb.harmonics_from_z(st, th, wt, z_all[:, :, None, :], True)
+        cp_p, cn_p, q0m, qpnm, qnpm = hm_res
+        lps = math.log(self.tc_span * math.pi)
+        lpi5 = np.where(np.isfinite(lpi3), lpi3 - lps, -np.inf)
+        lw_b = np.where(np.isfinite(lpi5), lpi5 - lq3 - lq_tc, -np.inf)
+        cm = (cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, u[:, 4], lw_b)
+        lsky, psi_j, lq_psi = self._marg_c(*cm)
+        lw5 = np.where(np.isfinite(lw_b), lw_b - lq_psi, -np.inf)
+        lt = lsky + lw5
         if not np.any(ok := np.isfinite(lt)):
             lmarg, vess = -np.inf, 0.0
         else:
@@ -521,50 +503,37 @@ class JointExtrinsicMarginalizer:
             vess = (float(np.sum(wn)) ** 2) / max(float(np.sum(wn * wn)), 1e-300)
         if not return_cache:
             return lmarg, {"vess": vess, "ess_frac": vess / m_pts}
-        ck = ["intrinsic_state", "ra", "dec", "cos_theta_jn", "log_pi3", "log_q3"]
-        ck += ["log_w_sky", "surv", "tc_nodes", "log_w_tc", "cp", "cn", "q0"]
-        ck += ["qpn", "qnp", "logl_sky", "logl_marg", "vess"]
-        cv = (st, ra, dec, cth, lpi3, lq3, lws, surv, tcn, lwtc, cp_s, cn_s)
-        kw_c = dict(zip(ck, (*cv, q0m, qpnm, qnpm, lsky, lmarg, vess), strict=True))
-        return lmarg, ExtrinsicEvaluationCache(**kw_c)
+        vals = (st, ra, dec, cth, tc_j, psi_j, lpi3, lq3, lw5)
+        vals += (cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, lsky, lmarg, vess)
+        ks = "intrinsic_state ra dec cos_theta_jn tc_vals psi_j log_pi3 log_q3 log_w5"
+        ks += " cp cn q0 qpn qnp logl_sky logl_marg vess"
+        dc = dict(zip(ks.split(), vals, strict=True))
+        return lmarg, ExtrinsicEvaluationCache(**dc)
 
     def reconstruct_extrinsic(self, params, cache, rng=None):
         """Draw exact conditional 7D sample (tc, ra, dec, pol, incl, phi0, dL)."""
         rng, c, rb = np.random.default_rng() if rng is None else rng, cache, self.rb
-        jl = _norm_choice(c.logl_sky[c.surv] + c.log_w_sky[c.surv], len(c.surv), rng)
-        js, cpj, cnj, ntc = int(c.surv[jl]), c.cp[jl], c.cn[jl], c.cp.shape[1]
-        qb = [np.broadcast_to(a[js], (ntc, a.shape[1])) for a in (c.q0, c.qpn, c.qnp)]
-        ltc = self._marg_c(cpj, cnj, *qb, np.zeros(ntc)) + c.log_w_tc[jl]
-        rs = _norm_choice(ltc, ntc, rng)
-        n_psi, psis = 256, np.linspace(0.0, math.pi, 256, endpoint=False)
-        sv = np.exp(-2j * psis)
-        s2, sr, sj = sv * sv, slice(rs, rs + 1), slice(js, js + 1)
-        cp_s = sv[:, None] * cpj[sr] + np.conj(sv)[:, None] * cnj[sr]
+        js = _norm_choice(c.logl_sky + c.log_w5, len(c.ra), rng)
+        psi_j, sj = float(c.psi_j[js]), slice(js, js + 1)
+        sv = np.exp(-2j * psi_j)
+        s2 = sv * sv
+        cp_s = sv * c.cp[sj] + np.conj(sv) * c.cn[sj]
         cp_s[:, 0] = np.real(cp_s[:, 0])
-        qp_s = c.q0[sj] + s2[:, None] * c.qpn[sj] + np.conj(s2)[:, None] * c.qnp[sj]
+        qp_s = c.q0[sj] + s2 * c.qpn[sj] + np.conj(s2) * c.qnp[sj]
         dref, sc = rb.reference_distance, rb.reference_distance / rb.dist_ref
         if mp_al := self.marginalize_phase and rb.is_aligned_single_stream:
-            hhp = np.maximum(np.real(qp_s[:, self._max_q_m]), 0.0)
-            q0_p = np.zeros((n_psi, c.q0.shape[1]), complex)
-            q0_p[:, self._max_q_m] = hhp
-            zq = 0 * q0_p
-            lpsi = self._marg_c(cp_s, 0 * cp_s, q0_p, zq, zq, np.zeros(n_psi))
-            ss = _norm_choice(lpsi, n_psi, rng)
-            psi_j = float(psis[ss]) + float(rng.uniform(-0.5, 0.5) * (math.pi / n_psi))
-            sh_draw, hh_sel = cp_s[ss, 2], float(hhp[ss])
+            sh_draw = cp_s[0, 2]
+            hh_sel = float(max(np.real(qp_s[0, self._max_q_m]), 0.0))
         else:
             shg, hhg, n_phi = mf.phase_grid_from_harmonics(cp_s, qp_s, rho_max=80.0)
             est = np.where(shg > 0, 0.5 * shg * shg / np.maximum(hhg, 1e-300), 0.0)
             si, pi = np.nonzero(est >= (float(np.max(est)) - 28.0))
             sp, hp = np.maximum(shg[si, pi], 0.0), np.maximum(hhg[si, pi], 1e-300)
-            ud = np.clip(
-                sp / np.maximum(hp, 1e-300), dref / self.dmax, dref / self.dmin
-            )
-            pk = _norm_choice(sp * ud - 0.5 * hp * ud * ud, len(si), rng)
-            ss, psel = int(si[pk]), int(pi[pk])
-            psi_j, phi0_d = float(psis[ss]), float(psel) * (2.0 * math.pi / n_phi)
-            sh_draw, hh_sel = float(shg[ss, psel]), float(max(hhg[ss, psel], 0.0))
-            sh_sel = sh_draw
+            ud = np.clip(sp / hp, dref / self.dmax, dref / self.dmin)
+            psel = int(pi[_norm_choice(sp * ud - 0.5 * hp * ud * ud, len(si), rng)])
+            phi0_d = float(psel) * (2.0 * math.pi / n_phi)
+            sh_draw = sh_sel = float(shg[0, psel])
+            hh_sel = float(max(hhg[0, psel], 0.0))
         dd = rb.draw_distance(sh_draw * sc, -0.5 * hh_sel * sc * sc, rng=rng)
         dist_d = float(dd[0]["distance"])
         if mp_al:
@@ -573,14 +542,12 @@ class JointExtrinsicMarginalizer:
             phi0_d = float(phis[_norm_choice(lph, 512, rng)])
             sh_sel = float(np.real(sh_draw * np.exp(-2j * phi0_d)))
         th_jn = math.acos(min(1.0, max(-1.0, float(c.cos_theta_jn[js]))))
-        a0 = c.intrinsic_state.jmodes.alpha0
-        incl_d, coa_d, pol_d = j_to_source_frame(
-            params, th_jn, phi0_d, psi_j, a0, rb.approximant, pol_period=self.pol_period
-        )
+        a0, pp = c.intrinsic_state.jmodes.alpha0, self.pol_period
+        ja = (params, th_jn, phi0_d, psi_j, a0, rb.approximant)
+        inc_d, coa_d, pol_d = j_to_source_frame(*ja, pol_period=pp)
         ud = dref / dist_d
-        rk = ["tc", "ra", "dec", "polarization", "inclination", "coa_phase"]
-        rk += ["distance", "theta_jn", "psi_j", "phi0_j", "loglr"]
-        ll_v = float(ud * sh_sel - 0.5 * ud * ud * hh_sel)
-        rv = (float(c.tc_nodes[jl, rs]), float(c.ra[js]), float(c.dec[js]), pol_d)
-        rv = (*rv, incl_d, coa_d, dist_d, th_jn, psi_j, phi0_d, ll_v)
-        return dict(zip(rk, rv, strict=True))
+        ks = "tc ra dec polarization inclination coa_phase distance"
+        ks = f"{ks} theta_jn psi_j phi0_j loglr".split()
+        r = float(ud * sh_sel - 0.5 * ud * ud * hh_sel)
+        v1 = (float(c.tc_vals[js]), float(c.ra[js]), float(c.dec[js]), pol_d, inc_d)
+        return dict(zip(ks, (*v1, coa_d, dist_d, th_jn, psi_j, phi0_d, r), strict=True))

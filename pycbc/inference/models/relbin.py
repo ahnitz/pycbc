@@ -162,9 +162,8 @@ def setup_bins(
     if not max_bin_df or float(max_bin_df) <= 0:
         return fbin_ind
     out, md = [int(fbin_ind[0])], float(max_bin_df)
-    for i0, i1 in itertools.pairwise(fbin_ind):
-        i0, i1, df_w = int(i0), int(i1), float(f_full[int(i1)] - f_full[int(i0)])
-        if df_w > md and (i1 - i0) > 1:
+    for i0, i1 in itertools.pairwise(map(int, fbin_ind)):
+        if (df_w := float(f_full[i1] - f_full[i0])) > md and (i1 - i0) > 1:
             pts = numpy.linspace(i0, i1, math.ceil(df_w / md) + 1, dtype=int)
             out.extend(int(v) for v in pts[1:] if int(v) > out[-1])
         elif i1 > out[-1]:
@@ -172,18 +171,16 @@ def setup_bins(
     return numpy.asarray(out, dtype=numpy.int64)
 
 
-IntrinsicModeState = make_dataclass(
-    "IntrinsicModeState",
-    ("jmodes", "r_edges", "r0", "r1", "m_stack", "is_aligned_single_stream"),
-)
+_IMS_FS = ("jmodes", "r_edges", "r0", "r1", "m_stack", "is_aligned_single_stream")
+IntrinsicModeState = make_dataclass("IntrinsicModeState", _IMS_FS)
 
 
 def _ylm_m2_terms(el, em):
-    f, n = math.factorial, (2 * el + 1) / (4 * math.pi)
-    pref = math.sqrt(n * f(el + em) * f(el - em) * f(el + 2) * f(el - 2))
+    f, k = math.factorial, (2 * el + 1) / (4 * math.pi)
+    pref = math.sqrt(k * f(el + em) * f(el - em) * f(el + 2) * f(el - 2))
     rs = range(max(0, 2 - em), min(el + 2, el - em) + 1)
-    d = lambda r: f(el + 2 - r) * f(r) * f(r + em - 2) * f(el - em - r)  # noqa: E731
-    c = lambda r: pref * ((-1) ** (r + em - 2)) / d(r)  # noqa: E731
+    den = lambda r: f(el + 2 - r) * f(r) * f(r + em - 2) * f(el - em - r)  # noqa: E731
+    c = lambda r: pref * ((-1) ** (r + em - 2)) / den(r)  # noqa: E731
     return tuple((c(r), 2 * el + 2 - em - 2 * r, 2 * r + em - 2) for r in rs)
 
 
@@ -261,7 +258,7 @@ class Relative(DistMarg, BaseGaussianNoise):
         mode_decomposition=False,
         **kwargs,
     ):
-        md = {"max_bin_df": None, "prec_version": None, "prune_modes": False}
+        md = {"max_bin_df": None, "prec_version": None, "prune_modes": True}
         md |= {"prune_snr": 50.0, "prune_tol_nats": 1e-4, "split_coprec": True}
         md |= {"dt_g": 5e-4, "tc_center": None, "tc_half_width": 0.15}
         md["reference_distance"] = 1.0
@@ -270,18 +267,20 @@ class Relative(DistMarg, BaseGaussianNoise):
         if isinstance(mode_decomposition, str) and mode_decomposition.lower() == "auto":
             sp = kwargs.get("static_params") or {}
             app = sp.get("approximant") or (fiducial_params or {}).get("approximant")
-            al_m = app in smooth_fd_mode_sequence_approximants()
-            self.mode_decomposition = use_rqmc or al_m
+            apps = smooth_fd_mode_sequence_approximants()
+            self.mode_decomposition = use_rqmc or (app in apps)
         else:
             self.mode_decomposition = bool(str_to_bool(mode_decomposition)) or use_rqmc
-        imp = marginalize_phase
-        explicit_mp = None if imp is None else bool(str_to_bool(imp))
+        mp_arg = marginalize_phase
+        explicit_mp = None if mp_arg is None else bool(str_to_bool(mp_arg))
         mp_init = (not self.mode_decomposition) if explicit_mp is None else explicit_mp
-        kw_m = self.setup_marginalization
-        vp, kw = kw_m(variable_params, marginalize_phase=mp_init, **kwargs)
+        vp, kw = self.setup_marginalization(
+            variable_params, marginalize_phase=mp_init, **kwargs
+        )
         super().__init__(vp, data, low_frequency_cutoff, **kw)
-        app_s = self.static_params.get("approximant")
-        self.still_needs_det_response = app_s in fd_det_sequence
+        self.still_needs_det_response = (
+            self.static_params.get("approximant") in fd_det_sequence
+        )
         self.f, self.df, self.end_time, self.det = {}, {}, {}, {}
         self.h00, self.h00_sparse = {}, {}
         self.fedges, self.edges, self.sdat = {}, {}, {}
@@ -866,17 +865,16 @@ class Relative(DistMarg, BaseGaussianNoise):
             self._current_stats.vess = ve = float(res.vess if wc else res["vess"])
             self._update_vess_stats(ve)
             if self.reconstruct_inline:
-                em = self.extrinsic_marg
-                rec = em.reconstruct_extrinsic(p, res, self.marginalize_rng)
+                rm = self.marginalize_rng
+                rec = self.extrinsic_marg.reconstruct_extrinsic(p, res, rm)
                 for name in self.reconstruct_stats:
                     setattr(self._current_stats, name, rec[name])
             return float(logl)
+        ra, dec, pol, tc = (float(p[k]) for k in ("ra", "dec", "polarization", "tc"))
         if not self.marginalize_phase and not self.is_aligned_single_stream:
             np, st = numpy, self.prepare_intrinsic(p, False)
-            ra, dec = float(p["ra"]), float(p["dec"])
-            pol, tc = float(p["polarization"]), float(p["tc"])
-            c2z, t_rel = 0.5 * np.exp(2j * st.jmodes.zeta_pol), {}
-            w1 = np.empty(len(self.ifos), complex)
+            c2z = 0.5 * np.exp(2j * st.jmodes.zeta_pol)
+            t_rel, w1 = {}, np.empty(len(self.ifos), complex)
             for k, i in enumerate(self.ifos):
                 d = self.det[i]
                 dt = float(d.time_delay_from_earth_center(ra, dec, tc))
@@ -887,8 +885,8 @@ class Relative(DistMarg, BaseGaussianNoise):
             th = np.array([st.jmodes.theta_jn])
             yp = _ylm_m2_eval(self._ylm_terms, self.active_modes, th)[0]
             yn, w1c = np.conj(yp), np.conj(w1)
-            zp_t = np.sum(w1[:, None] * (za[:, :nu] * yp[None]))
-            sh = float(np.real(zp_t + np.sum(w1c[:, None] * (za[:, nu:] * yn[None]))))
+            zp = np.sum(w1[:, None] * (za[:, :nu] * yp[None]))
+            sh = float(np.real(zp + np.sum(w1c[:, None] * (za[:, nu:] * yn[None]))))
             r0p, r0n, r1p, r1n = np.zeros((4, nc, self.n_bins), complex)
             for c, (sp, sn) in enumerate(zip(self._c_psl, self._c_nsl, strict=True)):
                 if sp is not None:
@@ -900,8 +898,6 @@ class Relative(DistMarg, BaseGaussianNoise):
             t01 = es(h0, self._b0_all, h0) + 2 * es(h0, self._b1_all, h1)
             hh = float(np.real(t01 + es(h1, self._b2_all, h1)))
         else:
-            ra, dec = float(p["ra"]), float(p["dec"])
-            pol, tc = float(p["polarization"]), float(p["tc"])
             cn, qn = self.evaluate_harmonics(p, ra, dec, pol, tc)
             if self.marginalize_phase:
                 q0 = float(qn[self._max_q_m].real)
@@ -909,9 +905,8 @@ class Relative(DistMarg, BaseGaussianNoise):
                     return cn[2], q0
                 return self.marginalize_loglr(cn[2], q0)
             p0 = float(p.get("coa_phase", 0.0))
-            sh, hh = self.sh_hh_at_phase(
-                cn, qn, p0 if self.is_aligned_single_stream else 0.0
-            )
+            p0 = p0 if self.is_aligned_single_stream else 0.0
+            sh, hh = self.sh_hh_at_phase(cn, qn, p0)
         if self.return_sh_hh:
             return sh, hh
         if self.distance_marginalization:
@@ -921,23 +916,19 @@ class Relative(DistMarg, BaseGaussianNoise):
 
     def _setup_mode_relbin(self, eps, explicit_mp, mcfg):
         np, ctg, red = numpy, numpy.ascontiguousarray, numpy.add.reduceat
-        self.ifos, self.det = (
-            (ifos := tuple(self.data.keys())),
-            {i: Detector(i) for i in ifos},
-        )
+        self.ifos = ifos = tuple(self.data.keys())
+        self.det = {i: Detector(i) for i in ifos}
         self.data_epochs = {i: float(self.data[i].epoch) for i in ifos}
         self.end_time = {i: float(self.data[i].end_time) for i in ifos}
         self.reference_distance = dref = float(mcfg["reference_distance"])
         self.prec_version = None if (pv := mcfg["prec_version"]) is None else int(pv)
         self.split_coprec = bool(str_to_bool(mcfg["split_coprec"]))
         self.dt_g, self._last_rqmc_cache = float(mcfg["dt_g"]), None
-        fid = self.fid_params
-        p = math.pi
-        dflt = {"tc": 0.0, "ra": p, "dec": 0.0, "inclination": 0.0, "polarization": p}
-        dflt["distance"] = dref
-        for k, v in dflt.items():
+        fid, p = self.fid_params, math.pi
+        d0 = {"tc": 0.0, "ra": p, "dec": 0.0, "inclination": 0.0, "polarization": p}
+        for k, v in (d0 | {"distance": dref}).items():
             fid.setdefault(k, v)
-        if getattr(self, "prior", None) and hasattr(self.prior, "bounds"):
+        if hasattr(getattr(self, "prior", None), "bounds"):
             for k, b in self.prior.bounds.items():
                 fid.setdefault(k, 0.5 * (float(b[0]) + float(b[1])))
         self.approximant = fid.get("approximant", self.static_params.get("approximant"))
@@ -952,12 +943,8 @@ class Relative(DistMarg, BaseGaussianNoise):
         inv_p, inv_sn_m = np.zeros(len(freqs_c), float), {}
         for i in self.ifos:
             pa = np.asarray(self.psds[i].data, np.float64)[k_lo : k_hi + 1]
-            mk = (
-                (ks_c >= self.kmin[i])
-                & (ks_c <= self.kmax[i])
-                & (pa > 0)
-                & np.isfinite(pa)
-            )
+            mk = (ks_c >= self.kmin[i]) & (ks_c <= self.kmax[i])
+            mk &= (pa > 0) & np.isfinite(pa)
             inv_sn_m[i] = v = np.where(mk, 1.0 / np.where(mk, pa, 1.0), 0.0)
             inv_p += v
         snr2_d = p_fid * inv_p
@@ -978,7 +965,7 @@ class Relative(DistMarg, BaseGaussianNoise):
         self.f_mid = ctg(0.5 * (self.f_edges[:-1] + self.f_edges[1:]))
         self.df_bins = ctg(self.f_edges[1:] - self.f_edges[:-1])
         fe, b_sl, b_fh, e0 = self.f_edges, [], [], 0
-        w_sub = 0.08 / (math.pi * self.dt_g)
+        w_sub = 0.16 / (math.pi * self.dt_g)
         while e0 < len(fe):
             e1 = e0 + 1
             while e1 < len(fe) and fe[e1] - fe[e0] <= w_sub:
@@ -1026,11 +1013,13 @@ class Relative(DistMarg, BaseGaussianNoise):
         psl = [slice(int(g[0]), int(g[-1]) + 1) if len(g) else None for g in p_idx]
         nsl = [None if al or not s else slice(s.start + nu, s.stop + nu) for s in psl]
         self._c_psl, self._c_nsl = tuple(psl), tuple(nsl)
-        self._c_groups = tuple(
-            (c, np.r_[psl[c]] if nsl[c] is None else np.r_[psl[c], nsl[c]])
-            for c in range(self.n_carriers)
-            if psl[c]
-        )
+        pn_z = zip(psl, nsl, strict=True)
+        cgr = [
+            (c, np.r_[p] if n is None else np.r_[p, n])
+            for c, (p, n) in enumerate(pn_z)
+            if p
+        ]
+        self._c_groups = tuple(cgr)
         am = self.active_modes
         self._k_dom = am.index((2, 2)) if (2, 2) in am else 0
         lm_all = set(am) | {(el, -em) for el, em in am}
@@ -1039,12 +1028,11 @@ class Relative(DistMarg, BaseGaussianNoise):
         self._rows_p, self._rows_n = emm + 4, -emm + 4
         self._max_q_m = 8 if (not al and any(el == 4 for el, _ in am)) else 4
         me = self.marginalized_extrinsic_priors
-        tc_p = me.get("tc")
-        has_b = tc_p and hasattr(tc_p, "bounds")
+        has_b = (tc_p := me.get("tc")) and hasattr(tc_p, "bounds")
         tc_b = tuple(map(float, tc_p.bounds["tc"])) if has_b else None
-        tc_c0, tc_hw0 = mcfg["tc_center"], float(mcfg["tc_half_width"])
+        tc_hw0 = float(mcfg["tc_half_width"])
         tc_d = float(fid["tc"] if tc_b is None else 0.5 * (tc_b[0] + tc_b[1]))
-        tc_c = tc_d if tc_c0 is None else float(tc_c0)
+        tc_c = tc_d if mcfg["tc_center"] is None else float(mcfg["tc_center"])
         hw_b = 0.5 * (tc_b[1] - tc_b[0]) + 0.01 if tc_b else tc_hw0
         tc_hw, tc_b = max(tc_hw0, hw_b), tc_b or (tc_c - tc_hw0, tc_c + tc_hw0)
         thw = float(tc_hw) + 0.055
@@ -1064,8 +1052,8 @@ class Relative(DistMarg, BaseGaussianNoise):
             self.b1[i] = ctg(red(pr * off[None, None], rstarts, axis=2), np.complex128)
             self.b2[i] = ctg(red(pr * off2[None, None], rstarts, axis=2), np.complex128)
         wda = ctg(np.concatenate(wd_list, 0))
-        st_args = (freqs_act, wda, self.bin_edges_c, self.f_mid)
-        a0_a, a1_a = summary_time_grid_c(*st_args, self.t_rel_min, self.dt_g, self.n_t)
+        sa = (freqs_act, wda, self.bin_edges_c, self.f_mid)
+        a0_a, a1_a = summary_time_grid_c(*sa, self.t_rel_min, self.dt_g, self.n_t)
         nc = self.n_carriers
         for di, i in enumerate(self.ifos):
             sl = slice(di * nc, (di + 1) * nc)
@@ -1074,19 +1062,20 @@ class Relative(DistMarg, BaseGaussianNoise):
             wab = np.zeros((nc, self.n_t, self.n_bins + 1), np.complex128)
             wab[:, :, :-1] = 0.5 * a0t - a1t
             wab[:, :, 1:] += 0.5 * a0t + a1t
-            self._w_ab[i] = ctg(wab)
+            self._w_ab[i] = ctg(wab, np.complex64)
         bs = (self.b0, self.b1, self.b2)
-        b_st = [ctg(np.stack([b[i] for i in self.ifos], 0)) for b in bs]
-        self._b0_all, self._b1_all, self._b2_all = b_st
+        self._b0_all, self._b1_all, self._b2_all = [
+            ctg(np.stack([b[i] for i in self.ifos], 0), np.complex64) for b in bs
+        ]
         if self.marginalize_extrinsic_rqmc:
             from .extrinsic_rqmc import JointExtrinsicMarginalizer as JointMarg
 
-            eo, mp = self.extrinsic_rqmc_opts, self.marginalize_phase
-            dp = getattr(self, "dist_prior", None) or me.get("distance")
-            kw_rq = dict(eo, marginalize_phase=mp)
+            eo = self.extrinsic_rqmc_opts
+            kw_rq = dict(eo, marginalize_phase=self.marginalize_phase)
             for k in ("dist_bounds", "dist_locs", "dist_density"):
                 if (v := getattr(self, k, None)) is not None:
                     kw_rq["d_bounds" if k == "dist_bounds" else k] = v
+            dp = getattr(self, "dist_prior", None) or me.get("distance")
             self.extrinsic_marg = JointMarg(self, tc_b, dist_prior=dp, **kw_rq)
 
     def _extract_jmodes(self, freqs, params):
@@ -1109,23 +1098,20 @@ class Relative(DistMarg, BaseGaussianNoise):
                 m += (r0[None] * v1 + r1[None] * v2) @ r1h
             else:
                 grp = [(c, r0[s], r1[s], s) for c, s in self._c_groups]
-                m = np.empty((len(self.ifos), k_s, k_s), np.complex128)
+                m = np.empty((len(self.ifos), k_s, k_s), np.complex64)
                 for i, (c1, g0a, g1a, sa) in enumerate(grp):
                     for j in range(i, len(grp)):
                         c2, g0b, g1b, sb = grp[j]
-                        v0, v1 = b0[:, c1, c2, None], b1[:, c1, c2, None]
-                        v2 = b2[:, c1, c2, None]
-                        g0hb, g1hb = np.conj(g0b.T), np.conj(g1b.T)
-                        blk = (g0a[None] * v0 + g1a[None] * v1) @ g0hb
-                        blk += (g0a[None] * v1 + g1a[None] * v2) @ g1hb
+                        v0, v1, v2 = (b[:, c1, c2, None] for b in (b0, b1, b2))
+                        blk = (g0a[None] * v0 + g1a[None] * v1) @ np.conj(g0b.T)
+                        blk += (g0a[None] * v1 + g1a[None] * v2) @ np.conj(g1b.T)
                         m[:, sa[:, None], sb[None, :]] = blk
                         if i != j:
-                            m[:, sb[:, None], sa[None, :]] = np.conj(
-                                blk.swapaxes(-1, -2)
-                            )
+                            bh = np.conj(blk.swapaxes(-1, -2))
+                            m[:, sb[:, None], sa[None, :]] = bh
             di = np.arange(k_s)
             m[:, di, di] = m[:, di, di].real
-            state.m_stack = m
+            state.m_stack = m.astype(np.complex128)
         return state.m_stack
 
     def prepare_intrinsic(self, params, compute_m=True):
@@ -1135,30 +1121,58 @@ class Relative(DistMarg, BaseGaussianNoise):
         idx, ci = self.active_mode_indices, self.stream_carrier
         al = self.is_aligned_single_stream
         raw = jm.h_pos[idx] if al else np.vstack((jm.h_pos[idx], jm.h_neg_conj[idx]))
-        r_e = ctg(raw * self.inv_carriers_edges[ci], complex)
-        r0 = ctg(0.5 * (r_e[:, :-1] + r_e[:, 1:]), np.complex128)
-        r1 = ctg((r_e[:, 1:] - r_e[:, :-1]) / self.df_bins[None], np.complex128)
+        r_e = ctg(raw * self.inv_carriers_edges[ci], np.complex64)
+        r0 = ctg(0.5 * (r_e[:, :-1] + r_e[:, 1:]), np.complex64)
+        r1 = ctg((r_e[:, 1:] - r_e[:, :-1]) / self.df_bins[None], np.complex64)
         st = IntrinsicModeState(jm, r_e, r0, r1, None, al)
         return (self._ensure_m_stack(st), st)[1] if compute_m else st
 
-    def dominant_snr_series(self, state, t_lo, t_hi):
-        """Compute coarse (2, 2) SNR^2 time series over [t_lo, t_hi] via BLAS."""
-        ms = self._ensure_m_stack(state)
+    def dominant_snr_peaks(self, state, t_lo, t_hi):
+        """Stride-4 (2, 2) SNR^2 scan + wide coherent zoom around peak per IFO."""
+        ms, np = self._ensure_m_stack(state), numpy
         glo = max(0, math.floor((t_lo - self.t_rel_min) / self.dt_g))
         ghi = min(self.n_t - 1, math.ceil((t_hi - self.t_rel_min) / self.dt_g))
-        t_grid = self.t_rel_min + numpy.arange(glo, ghi + 1, dtype=float) * self.dt_g
         kd, cd = self._k_dom, int(self.stream_carrier[self._k_dom])
-        s2_out, z_out = {}, {}
+        al, nu = state.is_aligned_single_stream, self.n_active_modes
+        kn, hm, ns = kd + nu, (not al) or nu > 1, ms.shape[1]
+        eye_s, tpk, sigt, r2p = np.eye(ns) if hm else None, {}, {}, {}
         for di, ifo in enumerate(self.ifos):
-            ab = self._w_ab[ifo][cd, glo : ghi + 1]
-            zp = ab @ state.r_edges[kd]
-            s2 = (numpy.abs(zp) ** 2) / max(float(ms[di, kd, kd].real), 1e-30)
-            if not state.is_aligned_single_stream:
-                kn = kd + self.n_active_modes
+            ab, d_kd = self._w_ab[ifo], max(float(ms[di, kd, kd].real), 1e-30)
+            z4 = ab[cd, glo : ghi + 1 : 4] @ state.r_edges[kd]
+            s4 = (np.real(z4 * np.conj(z4)) / d_kd).astype(float)
+            if not al:
+                z4n = ab[cd, glo : ghi + 1 : 4] @ state.r_edges[kn]
                 d_kn = max(float(ms[di, kn, kn].real), 1e-30)
-                s2 = s2 + (numpy.abs(ab @ state.r_edges[kn]) ** 2) / d_kn
-            s2_out[ifo], z_out[ifo] = s2, zp
-        return t_grid, s2_out, z_out
+                s4 = s4 + np.real(z4n * np.conj(z4n)) / d_kn
+            gpk = glo + 4 * int(np.argmax(s4))
+            z0, z1 = max(glo, gpk - 24), min(ghi + 1, gpk + 25)
+            zp = ab[cd, z0:z1] @ state.r_edges[kd]
+            s22 = np.real(zp * np.conj(zp)).astype(float) / d_kd
+            if not al:
+                zn = ab[cd, z0:z1] @ state.r_edges[kn]
+                s22 = s22 + np.real(zn * np.conj(zn)).astype(float) / d_kn
+            s_z = s22
+            if hm:
+                zm = np.empty((z1 - z0, ns), complex)
+                for c, sl in self._c_groups:
+                    zm[:, sl] = ab[c, z0:z1] @ state.r_edges[sl].T
+                reg = max(1e-4 * float(np.max(np.real(np.diag(ms[di])))), 1e-30)
+                y = np.linalg.solve(ms[di] + reg * eye_s, zm.T)
+                s_z = np.real(np.sum(zm.conj() * y.T, axis=1))
+            ip, ip2 = int(np.argmax(s_z)), int(np.argmax(s22))
+            tp, r2 = self.t_rel_min + (z0 + ip) * self.dt_g, max(float(s_z[ip]), 0.5)
+            if 0 < ip < len(s_z) - 1:
+                ym, y0, yp = float(s_z[ip - 1]), float(s_z[ip]), float(s_z[ip + 1])
+                if (d2 := ym - 2.0 * y0 + yp) < -1e-12:
+                    tp += max(-0.5, min(0.5, 0.5 * (ym - yp) / d2)) * self.dt_g
+                    r2 = max(r2, y0 - 0.125 * ((ym - yp) ** 2) / d2)
+            stc = 0.005
+            if 0 < ip2 < len(s22) - 1:
+                d2w = float(s22[ip2 - 1] - 2.0 * s22[ip2] + s22[ip2 + 1])
+                if (curv := max(-d2w / (self.dt_g * self.dt_g), 0.0)) > 1e-6:
+                    stc = 1.0 / math.sqrt(max(0.5 * curv, 1e-6))
+            sigt[ifo], tpk[ifo], r2p[ifo] = min(0.015, max(3e-5, stc)), tp, r2
+        return tpk, sigt, r2p
 
     def _eval_z_impl(self, state, t_by_ifo):
         np, ctg = numpy, numpy.ascontiguousarray
@@ -1168,7 +1182,7 @@ class Relative(DistMarg, BaseGaussianNoise):
             if sp is not None:
                 rp = state.r_edges[sp]
                 rm = rp if sn is None else np.concatenate((rp, state.r_edges[sn]), 0)
-                b_mats.append(ctg(rm.T, complex))
+                b_mats.append(ctg(rm.T, np.complex64))
         z_out = np.empty((len(self.ifos), *out_sh), complex)
         st_off = np.arange(6, dtype=np.int64)[None]
         for di, ifo in enumerate(self.ifos):
@@ -1203,27 +1217,19 @@ class Relative(DistMarg, BaseGaussianNoise):
                     zg = ctg(np.stack([wag[:, sl] @ bm[sl] for sl in self._band_sl], 0))
                     res = z_lagrange6_c(zg, st_cols, u_frac, self.dt_g, self._band_fhet)
                 else:
-                    res = wa[c, gsl] @ bm
+                    res = (wa[c, gsl] @ bm).astype(np.complex128)
                 res, bi, kc = res.reshape(*out_sh[:-1], -1), bi + 1, sp.stop - sp.start
                 if sn is None:
                     z_out[di, ..., sp] = res
                 else:
-                    z_out[di, ..., sp], z_out[di, ..., sn] = (
-                        res[..., :kc],
-                        res[..., kc:],
-                    )
+                    a, b = res[..., :kc], res[..., kc:]
+                    z_out[di, ..., sp], z_out[di, ..., sn] = a, b
         return z_out
 
     def eval_z_at_times(self, state, t_rel_by_ifo, streams=None):
         """Evaluate shifted z_{d, k}(t) via Cython + BLAS."""
         z = self._eval_z_impl(state, t_rel_by_ifo)
         return z if streams is None else numpy.ascontiguousarray(z[..., streams])
-
-    def eval_z_tc_grid(self, state, t_sky_by_ifo, dt_tc):
-        """Factored BLAS evaluation of z_{d, s, k, nu} on shared 1D dt_tc offsets."""
-        dt = numpy.asarray(dt_tc, float)[None, :]
-        t2 = {i: numpy.asarray(t_sky_by_ifo[i], float)[:, None] + dt for i in self.ifos}
-        return self._eval_z_impl(state, t2)
 
     def harmonics_from_z(self, state, th, wt, z_all, compute_q=True):
         """Combine (z_all, wt, theta_jn) into (cp, cn, q0, qpn, qnp) harmonics."""
@@ -1232,16 +1238,13 @@ class Relative(DistMarg, BaseGaussianNoise):
         ap, an = np.zeros((m_pts, ntc, 9), complex), np.zeros((m_pts, ntc, 9), complex)
         yp_a = _ylm_m2_eval(self._ylm_terms, self.active_modes, th)
         zp = np.einsum("dm,dmtr->mtr", wt, z_all if al else z_all[:, :, :, :nu])
-        zn = np.einsum(
-            "dm,dmtr->mtr", np.conj(wt), z_all if al else z_all[:, :, :, nu:]
-        )
-        if al:
-            neg = [(el, -em) for el, em in self.active_modes]
-            y_p = _ylm_m2_eval(self._ylm_terms, neg, th)
-            s_l = np.array([(-1) ** el for el, _ in self.active_modes], float)[None]
-            y_n, rn = s_l * np.conj(yp_a), self._rows_p
-        else:
-            y_p, y_n, rn = yp_a, np.conj(yp_a), self._rows_n
+        zr = z_all if al else z_all[:, :, :, nu:]
+        zn = np.einsum("dm,dmtr->mtr", np.conj(wt), zr)
+        neg = [(el, -em) for el, em in self.active_modes]
+        y_p = yp_a if not al else _ylm_m2_eval(self._ylm_terms, neg, th)
+        s_l = np.array([(-1) ** el for el, _ in self.active_modes], float)[None]
+        y_n = s_l * np.conj(yp_a) if al else np.conj(yp_a)
+        rn = self._rows_p if al else self._rows_n
         for k in range(nu):
             ap[:, :, self._rows_p[k]] += y_p[:, k, None] * zp[:, :, k]
             an[:, :, rn[k]] += y_n[:, k, None] * zn[:, :, k]

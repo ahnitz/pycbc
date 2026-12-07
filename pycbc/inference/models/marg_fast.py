@@ -68,11 +68,11 @@ def _resolve_distance_spec(
     if la[1] < la[0]:
         o = np.argsort(la)
         la, da = la[o], da[o]
-    trap = getattr(np, "trapezoid", None)
-    a0 = trap(da, la) if trap else np.sum(0.5 * (da[1:] + da[:-1]) * np.diff(la))
-    if (area := float(a0)) <= 0.0 or not np.isfinite(area):
+    a0 = float(np.sum(0.5 * (da[1:] + da[:-1]) * np.diff(la)))
+    if a0 <= 0.0 or not np.isfinite(a0):
         raise ValueError("dist_density must have positive finite integral")
-    da, d0 = da / area, float(la[0] if dmin is None else dmin)
+    da = da / a0
+    d0 = float(la[0] if dmin is None else dmin)
     d1 = float(la[-1] if dmax is None else dmax)
 
     def tab(d):
@@ -168,16 +168,17 @@ def _choose_n_phi(c, q, mo, n_phi=None, rho_max=None):
         if q is None:
             raise ValueError("Either q_n or rho_max must be provided")
         w = np.maximum(1.0, 0.5 * np.arange(c.shape[-1], dtype=float))
-        sb, m = np.sum(np.abs(c) * w, axis=-1), (q.shape[-1] - 1) // 2
-        if q.shape[-1] == 1:
+        m = (q.shape[-1] - 1) // 2
+        sb = np.sum(np.abs(c) * w, axis=-1)
+        if m == 0:
             hm, qm = np.real(q[..., 0]), 0.0
         else:
             nc = max(16, 2 ** math.ceil(math.log2(max(2 * m + 2, 16))))
             hm = np.maximum(_q_irfft(q, nc).min(axis=-1), 1e-300)
             qm = np.sum(np.arange(1, m + 1, dtype=float) * np.abs(q[..., m + 1 :]), -1)
         rho_max = float(np.max((sb + qm) / np.sqrt(np.maximum(hm, 1e-300))))
-    np_v = max(64.0, 16.0 * max(float(rho_max), 1.0), 2 * mo + 2)
-    return 1 << math.ceil(math.log2(np_v))
+    nv = max(64.0, 16.0 * max(float(rho_max), 1.0), 2 * mo + 2)
+    return 1 << math.ceil(math.log2(nv))
 
 
 def phase_grid_from_harmonics(c_n, q_n, n_phi=None, rho_max=None):
