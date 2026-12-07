@@ -14,15 +14,14 @@
 # with this program; if not, write to the Free Software Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-import io
 import unittest
+import warnings
 
 import numpy
 from utils import parse_args_cpu_only, simple_exit
 
 from pycbc import distributions, transforms
-from pycbc.inference import models
-from pycbc.inference.sampler import dynesty as dyn_samp
+from pycbc.inference import models, sampler
 from pycbc.io.record import FieldArray
 from pycbc.workflow import WorkflowConfigParser
 
@@ -133,14 +132,13 @@ class TestTransforms(unittest.TestCase):
         SB, PB = T.CartesianSpinToSphericalBall, T.PriorProbit
 
         def fd_det(tr, pt, eps=1e-6):
-            ks, os = tr._inputs, tr._outputs
-            mat = np.zeros((len(os), len(ks)))
-            for j, k in enumerate(ks):
+            mat = []
+            for k in tr._inputs:
                 h = eps * max(1.0, abs(pt[k]))
                 fp = tr.transform({**pt, k: pt[k] + h})
                 fm = tr.transform({**pt, k: pt[k] - h})
-                mat[:, j] = [(fp[ok] - fm[ok]) / (2.0 * h) for ok in os]
-            return float(np.linalg.det(mat))
+                mat.append([(fp[o] - fm[o]) / (2.0 * h) for o in tr._outputs])
+            return float(np.linalg.det(np.transpose(mat)))
 
         sp = {"spin1x": 0.2, "spin1y": -0.3, "spin1z": 0.4}
         tz = D.Trapezoid(x=(0, 4), **{"semimin-x": 1.0, "semimax-x": 3.0})
@@ -150,6 +148,7 @@ class TestTransforms(unittest.TestCase):
             (MM(False), {"mass1": 18.0, "mass2": 9.0}, {"mass1": 0.0, "mass2": 5.0}),
             (MM(True), {"mass1": 22.0, "mass2": 9.0}, None),
             (SB("chi3", 0.9), sp, {"spin1x": 0.9, "spin1y": 0.5, "spin1z": 0.0}),
+            (SB("linear", 0.9), sp, {"spin1x": 0.9, "spin1y": 0.5, "spin1z": 0.0}),
             (SB("tanh", 0.9), sp, {"spin1x": 0.9, "spin1y": 0.0, "spin1z": 0.0}),
             (PB("x", "z", D.Uniform(x=(1, 5))), {"x": 2.7}, {"x": 0.5}),
             (PB("x", "z", D.UniformPowerLaw(dim=3, x=(10, 100))), {"x": 42.0}, None),
@@ -158,88 +157,93 @@ class TestTransforms(unittest.TestCase):
             (PB("x", "z", tz), {"x": 2.2}, None),
             (PB("x", "z", gs), {"x": 0.9}, None),
         ]
+        ts = T.transforms
         for tr, sc, bad in cases:
-            self.assertIs(T.transforms[tr.name], type(tr))
-            self.assertIs(T.transforms[tr.inverse.name], tr.inverse)
+            self.assertEqual((ts[tr.name], ts[tr.inverse.name]), (type(tr), tr.inverse))
             inv = tr.inverse_transform(tr.transform(sc))
-            self.assertTrue(all(isinstance(inv[k], float) for k in sc))
-            self.assertLess(max(abs(inv[k] - v) for k, v in sc.items()), 1e-12)
+            ok = all(isinstance(inv[k], float) for k in sc)
+            self.assertTrue(ok and max(abs(inv[k] - v) for k, v in sc.items()) < 1e-12)
             arr = {k: np.array([v, v * 0.95]) for k, v in sc.items()}
-            fa = FieldArray.from_arrays(list(arr.values()), names=list(arr.keys()))
-            for box in (arr, fa):
+            for box in (arr, FieldArray.from_arrays([*arr.values()], names=[*arr])):
                 rec = tr.inverse_transform(tr.transform(box))
-                err = max(np.max(np.abs(rec[k] - arr[k])) for k in arr)
-                self.assertLess(err, 1e-12)
+                self.assertTrue(max(abs(rec[k] - arr[k]).max() for k in arr) < 1e-12)
             self.assertIsInstance(tr.jacobian(arr), np.ndarray)
             if bad is not None:
                 self.assertTrue(all(np.isnan(tr.transform(bad)[k]) for k in tr.outputs))
             jf, ji = tr.jacobian(sc), tr.inverse_jacobian(tr.transform(sc))
             dfd = fd_det(tr, sc) * (2.0 if getattr(tr, "mirror", False) else 1.0)
-            self.assertLess(abs(jf - dfd) / abs(dfd), 1e-9)
-            self.assertLess(abs(jf * ji - 1.0), 1e-12)
-        for c, kw in [(TT, {"f_lower": 0}), (MM, {"mirror": "x"}), (SB, {"rmax": 0})]:
-            self.assertRaises(ValueError, c, **kw)
+            d = abs(jf - dfd)
+            self.assertTrue(d < 1e-9 * abs(dfd) and abs(jf * ji - 1) < 1e-12)
+        for c, k in [(TT, {"f_lower": 0}), (MM, {"mirror": "x"}), (SB, {"rmax": 0})]:
+            self.assertRaises(ValueError, c, **k)
         self.assertRaises(ValueError, SB, radial_mode="x")
         zs = np.linspace(-2.5, 2.5, 9)
-        for pr, _, _ in cases[5:]:
+        l2p = 0.5 * (zs * zs + np.log(2 * np.pi))
+        for pr, _, _ in cases[6:]:
             xs = pr.inverse_transform({"z": zs})["x"]
             ij = np.abs(pr.inverse_jacobian({"z": zs}))
-            lp = np.asarray(pr._dist.logpdf(x=xs)) + np.log(ij)
-            err = lp + 0.5 * zs * zs + 0.5 * np.log(2 * np.pi)
+            err = np.asarray(pr._dist.logpdf(x=xs)) + np.log(ij) + l2p
             self.assertLess(np.max(np.abs(err)), 1e-10)
-        # Mirror symmetry/measure, JointDistribution, config + sampler integration
-        tr, tr0 = MM(True), MM(False)
-        jm = abs(tr.inverse_jacobian({"mchirp": 15.0, "delta": -0.3}))
-        jp = abs(tr.inverse_jacobian({"mchirp": 15.0, "delta": 0.3}))
-        self.assertAlmostEqual(jm, jp, places=12)
-        mc, de = np.linspace(10.0625, 19.9375, 80), np.linspace(-0.49375, 0.49375, 80)
-        mg, dg = np.meshgrid(mc, de, indexing="ij")
-        mh, dh = np.meshgrid(mc, de[de > 0.0], indexing="ij")
-        v1 = np.sum(np.abs(tr.inverse_jacobian({"mchirp": mg, "delta": dg})))
-        v0 = np.sum(np.abs(tr0.inverse_jacobian({"mchirp": mh, "delta": dh})))
+        for sb in (SB("chi3", 0.9), SB("linear", 0.9), SB("tanh", 0.9)):
+            for ph in (-0.1, 2.0 * np.pi):
+                b = {"spin1_u": 0.3, "spin1_costheta": 0.2, "spin1_phi": ph}
+                bad = all(np.isnan(sb.inverse_transform(b)[k]) for k in sb.inputs)
+                self.assertTrue(bad and np.isnan(sb.inverse_jacobian(b)))
+        v3 = np.array([[0.1, 0.4, 0.8], [-0.5, 0.1, 0.7], [0.2, 2.1, 5.0]])
+        ps = dict(zip((sbl := SB("linear", 0.9))._ko, v3, strict=True))
+        c2 = sum(sbl.inverse_transform(ps)[k] ** 2 for k in sbl._ki)
+        self.assertLess(np.ptp(np.abs(sbl.inverse_jacobian(ps)) / c2), 1e-12)
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always", RuntimeWarning)
+            ok = np.isnan(cases[6][0].inverse_transform({"z": 50.0})["x"])
+            ok = ok and np.isnan(cases[6][0].inverse_jacobian({"z": -50.0}))
+            self.assertTrue(ok and not [w for w in ws if w.category is RuntimeWarning])
+        tr, tr0, pm = MM(True), MM(False), {"mchirp": 15.0, "delta": 0.3}
+        jm = abs(tr.inverse_jacobian({**pm, "delta": -0.3}))
+        self.assertAlmostEqual(abs(tr.inverse_jacobian(pm)), jm, places=12)
+        mc = np.linspace(10.0625, 19.9375, 40)[:, None]
+        de = np.linspace(-0.49375, 0.49375, 40)
+        v1 = np.sum(np.abs(tr.inverse_jacobian({"mchirp": mc, "delta": de})))
+        v0 = np.sum(np.abs(tr0.inverse_jacobian({"mchirp": mc, "delta": de[de > 0]})))
         self.assertLess(abs(v1 / v0 - 1.0), 1e-12)
         jd = D.JointDistribution(["x", "y"], D.Uniform(x=(1, 3)), D.Uniform(y=(0, 2)))
         self.assertAlmostEqual(PB("y", "zy", jd).transform({"y": 1})["zy"], 0.0)
 
-        def cp_parse(txt):
-            cp = WorkflowConfigParser()
-            cp.read_file(io.StringIO(txt))
-            return cp
+        def cp_p(t, h=True):
+            c = WorkflowConfigParser()
+            s = ("[model]; name=test_normal; [variable_params]; " if h else "") + t
+            c.read_string(s.replace("; ", "\n"))
+            return c
 
-        c0 = """[prior-x]\nname=uniform_log10\nmin-x=1\nmax-x=100
-[t-z]\nname=prior_probit\ninputvar=x\noutputvar=z
-[t-y]\nname=probit_to_prior\ninputvar=z\noutputvar=y\nprior_type=uniform
-min-y=2\nmax-y=6"""
-        t1 = T.read_transforms_from_config(cp_parse(c0), "t")[0]
+        c0 = "[prior-x]; name=uniform_log10; min-x=1; max-x=100; [t-z]; "
+        c0 += "name=prior_probit; inputvar=x; outputvar=z"
+        t1 = (rt := T.read_transforms_from_config)(cp_p(c0, False), "t")[0]
         rec = t1.inverse_transform(t1.transform({"x": 10}))["x"]
         self.assertLess(abs(rec - 10), 1e-12)
-        cb = "[t-z]\nname=prior_probit\ninputvar=x\noutputvar=z\nmin-x=1\n"
-        self.assertRaises(ValueError, T.read_transforms_from_config, cp_parse(cb), "t")
-        b = (("m1", 5, 40), ("m2", 5, 40), ("sx", -1, 1), ("sy", -1, 1), ("sz", -1, 1))
-        pr = "".join(
-            f"[prior-{k}]\nname=uniform\nmin-{k}={a}\nmax-{k}={v}\n" for k, a, v in b
-        )
-        c1 = f"""[model]\nname=test_normal\n[variable_params]\nm1=\nm2=\nsx=\nsy=\nsz=
-{pr}[sampling_params]\nm1,m2=tau0,tau3\nsx,sy,sz=u,mu,phi
-[sampling_transforms-tau0+tau3]\nname=mass1_mass2_to_tau0_tau3
-f_lower=20\nmass1_param=m1\nmass2_param=m2
-[sampling_transforms-u+mu+phi]\nname=cartesian_spin_to_spherical_ball
-x=sx\ny=sy\nz=sz\nradial=u\npolar=mu\nazimuthal=phi\nrmax=1.8"""
-        m1 = models.read_from_config(cp_parse(c1))
-        r = m1.prior_rvs(size=1)
-        pt = {k: float(r[k][0]) for k in m1.sampling_params}
-        m1.update(**pt)
+        cb = "[t-z]; name=prior_probit; inputvar=x; outputvar=z; min-x=1"
+        self.assertRaises(ValueError, rt, cp_p(cb, False), "t")
+        p = "[prior-{0}]; name=uniform; min-{0}={1}; max-{0}={2}; "
+        ks = "mass1 mass2 spin1x spin1y spin1z".split()
+        pr = "".join(p.format(k, *(k[0] == "m" and (5, 40) or (-1, 1))) for k in ks)
+        c1 = "; ".join(f"{k}=" for k in ks) + f"; {pr}[sampling_params]; "
+        c1 += "mass1,mass2=tau0,tau3; spin1x,spin1y,spin1z=spin1_u,"
+        c1 += "spin1_costheta,spin1_phi; [sampling_transforms-tau0+tau3]; name="
+        c1 += "mass1_mass2_to_tau0_tau3; [sampling_transforms-spin1_u+"
+        c1 += "spin1_costheta+spin1_phi]; name=cartesian_spin_to_spherical_ball; "
+        c1 += "rmax=1.8"
+        m1 = models.read_from_config(cp_p(c1))
+        st = m1.sampling_transforms.sampling_transforms
+        pt = T.apply_transforms({"mass1": 20.0, "mass2": 15.0, **sp}, st)
+        m1.update(**(pt := {k: pt[k] for k in m1.sampling_params}))
+        j = T.compute_jacobian(pt, st, True)
         self.assertTrue(np.isfinite(m1.logposterior))
-        jex = T.compute_jacobian(pt, m1.sampling_transforms.sampling_transforms, True)
-        lj = float(np.log(abs(jex)))
-        self.assertAlmostEqual(m1.current_stats["logjacobian"], lj, places=12)
-        c2 = """[model]\nname=test_normal\n[variable_params]\nz=
-[prior-z]\nname=gaussian\nmin-z=-6\nmax-z=6\nz_mean=0\nz_var=1
-[waveform_transforms-x]\nname=probit_to_prior\ninputvar=z\noutputvar=x
-prior_type=uniform\nmin-x=10\nmax-x=30"""
-        m2 = models.read_from_config(cp_parse(c2))
-        kw = {"extra_kwds": {}, "internal_kwds": {}, "run_kwds": {"maxcall": 15}}
-        dyn_samp.DynestySampler(m2, nlive=8, **kw).run()
+        self.assertAlmostEqual(m1.current_stats["logjacobian"], np.log(abs(j)), 12)
+        c2 = "z=; [prior-z]; name=gaussian; min-z=-6; max-z=6; z_mean=0; "
+        c2 += "z_var=1; [waveform_transforms-x]; name=probit_to_prior; "
+        c2 += "inputvar=z; outputvar=x; min-x=10; max-x=30"
+        m2 = models.read_from_config(cp_p(c2))
+        kw = dict(extra_kwds={}, internal_kwds={}, maxcall=15)
+        sampler.samplers["dynesty"](m2, 8, **kw).run()
         u_t = np.array([0.2, 0.7])
         x_tr = m2.waveform_transforms[0].transform(m2.prior_distribution.cdfinv(z=u_t))
         self.assertLess(np.max(np.abs(x_tr["x"] - (10.0 + 20.0 * u_t))), 1e-6)

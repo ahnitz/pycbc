@@ -3065,7 +3065,7 @@ def _out(tr, m, ks, vs, r, ok):
 
 def _q(fn):
     def _w(*a, **kw):
-        with numpy.errstate(invalid="ignore", divide="ignore"):
+        with numpy.errstate(invalid="ignore", divide="ignore", over="ignore"):
             return fn(*a, **kw)
 
     return _w
@@ -3075,15 +3075,17 @@ def _bind(tr, spec, n, kw):
     ps = [tuple(s.split("=")) for s in spec.split(",")]
     if bad := set(kw) - {k for k, _ in ps}:
         raise TypeError(f"Unexpected keyword(s): {sorted(bad)}")
-    vals = [kw.get(k, d) for k, d in ps]
-    for (k, _), v in zip(ps, vals, strict=True):
+    for (k, _), v in zip(ps, vals := [kw.get(k, d) for k, d in ps], strict=True):
         setattr(tr, k, v)
     tr._ki, tr._ko = tuple(vals[:n]), tuple(vals[n:])
     tr._inputs, tr._outputs = list(tr._ki), list(tr._ko)
     BaseTransform.__init__(tr)
 
 
-def _inv_cls(base, cname, **attrs):
+_NEW = []
+
+
+def _inv_cls(base, cname):
     rn = "".join(f"_{c}" if i and c.isupper() else c for i, c in enumerate(cname))
 
     class _I(base):
@@ -3096,9 +3098,8 @@ def _inv_cls(base, cname, **attrs):
             self._inputs, self._outputs = self._outputs, self._inputs
             BaseTransform.__init__(self)
 
-    for k, v in attrs.items():
-        setattr(_I, k, v)
     _I.__name__, _I.__qualname__, base.inverse = cname, cname, _I
+    _NEW.extend((base, _I))
     return _I
 
 
@@ -3114,36 +3115,38 @@ class Mass1Mass2ToTau0Tau3(BaseTransform):
         sp = "mass1_param=mass1,mass2_param=mass2,tau0_param=tau0,tau3_param=tau3"
         _bind(self, sp, 2, kw)
 
+    def _t03(self, a, b):
+        c, fl = conversions, self.f_lower
+        return c.tau0_from_mass1_mass2(a, b, fl), c.tau3_from_mass1_mass2(a, b, fl)
+
     @_q
     def transform(self, maps):
         r, (a, b) = _in(maps, self._ki)
-        fl, c = self.f_lower, conversions
-        vs = (c.tau0_from_mass1_mass2(a, b, fl), c.tau3_from_mass1_mass2(a, b, fl))
-        return _out(self, maps, self._ko, vs, r, (a > 0) & (b > 0))
+        return _out(self, maps, self._ko, self._t03(a, b), r, (a > 0) & (b > 0))
+
+    def _m_et(self, a, b):
+        c, fl = conversions, self.f_lower
+        mt, et = c.mtotal_from_tau0_tau3(a, b, fl), c.eta_from_tau0_tau3(a, b, fl)
+        return mt, et, numpy.sqrt(numpy.maximum(0.0, 1.0 - 4.0 * et))
 
     @_q
     def inverse_transform(self, maps):
         r, (a, b) = _in(maps, self._ko)
-        c, fl = conversions, self.f_lower
-        mt, et = c.mtotal_from_tau0_tau3(a, b, fl), c.eta_from_tau0_tau3(a, b, fl)
-        ok = (a > 0) & (b > 0) & (et > 0) & (et <= 0.25)
-        dm = 0.5 * mt * numpy.sqrt(numpy.maximum(0.0, 1.0 - 4.0 * et))
+        mt, et, s = self._m_et(a, b)
+        ok, dm = (a > 0) & (b > 0) & (et > 0) & (et <= 0.25), 0.5 * mt * s
         return _out(self, maps, self._ki, (0.5 * mt + dm, 0.5 * mt - dm), r, ok)
 
     @_q
     def jacobian(self, maps):
         r, (a, b) = _in(maps, self._ki)
-        c, fl = conversions, self.f_lower
-        t0, t3 = c.tau0_from_mass1_mass2(a, b, fl), c.tau3_from_mass1_mass2(a, b, fl)
+        t0, t3 = self._t03(a, b)
         j = ((a - b) * t0 * t3) / ((a + b) * a * b)
         return _ms(numpy.where((a > 0) & (b > 0), j, numpy.nan), *r)
 
     @_q
     def inverse_jacobian(self, maps):
         r, (a, b) = _in(maps, self._ko)
-        c, fl = conversions, self.f_lower
-        mt, et = c.mtotal_from_tau0_tau3(a, b, fl), c.eta_from_tau0_tau3(a, b, fl)
-        s = numpy.sqrt(numpy.maximum(0.0, 1.0 - 4.0 * et))
+        mt, et, s = self._m_et(a, b)
         ok = (a > 0) & (b > 0) & (et > 0) & (et < 0.25)
         return _ms(numpy.where(ok, (mt * mt * et) / (a * b * s), numpy.nan), *r)
 
@@ -3162,26 +3165,22 @@ class PriorProbit(BaseTransform):
         v, o = (inputvar, outputvar) if self._var_is_input else (outputvar, inputvar)
         self._inputvar, self._outputvar = v, o
         d = D.Uniform(**{v: domain}) if distribution is None else distribution
-        if hasattr(d, "distributions"):
-            d = next((x for x in d.distributions if v in x.params), None)
+        d = next((x for x in getattr(d, "distributions", (d,)) if v in x.params), None)
         if d is None or v not in d.params:
             raise ValueError(f"Parameter '{v}' not found in distribution")
         if len(d.params) > 1:
-            a2k = {"_mean": f"{v}_mean", "_var": f"{v}_var"}
-            a2k.update({"_semimins": f"semimin-{v}", "_semimaxs": f"semimax-{v}"})
+            a2k = dict(_mean=f"{v}_mean", _var=f"{v}_var", _semimins=f"semimin-{v}")
+            a2k["_semimaxs"] = f"semimax-{v}"
             kw = {k: getattr(d, a)[v] for a, k in a2k.items() if hasattr(d, a)}
-            if hasattr(d, "dim"):
-                kw["dim"] = d.dim
+            kw |= {"dim": d.dim} if hasattr(d, "dim") else {}
             d = type(d)(**{v: d.bounds[v]}, **kw)
-        self._dist, self._mid = d, float(d._cdfinv_param(v, 0.5))
+        self._D, self._dist, self._mid = D, d, float(d._cdfinv_param(v, 0.5))
         self._inputs, self._outputs = [v], [o]
         super().__init__()
 
     @_q
     def _x_to_z(self, xa):
-        from pycbc import distributions as D
-
-        np, d, v = numpy, self._dist, self._inputvar
+        np, D, d, v = numpy, self._D, self._dist, self._inputvar
         a, b = (float(t) for t in d.bounds[v])
         ok = np.isfinite(xa) & (xa >= a) & (xa <= b)
         xs = np.where(ok, xa, a if np.isfinite(a) else 0.0)
@@ -3207,7 +3206,7 @@ class PriorProbit(BaseTransform):
         return np.where(ok, ndtri(np.clip(u, 1e-15, 1.0 - 1e-15)), np.nan)
 
     def _z_to_x(self, za):
-        ok = numpy.isfinite(za)
+        ok = numpy.isfinite(za) & (numpy.abs(za) <= 8.2)
         u = numpy.clip(ndtr(numpy.where(ok, za, 0.0)), 1e-15, 1.0 - 1e-15)
         return numpy.where(ok, self._dist._cdfinv_param(self._inputvar, u), numpy.nan)
 
@@ -3227,10 +3226,9 @@ class PriorProbit(BaseTransform):
         xa, z = (va, self._x_to_z(va)) if fwd else (self._z_to_x(va), va)
         ok = numpy.isfinite(xa) & numpy.isfinite(z)
         lp = numpy.asarray(d.logpdf(**{v: numpy.where(ok, xa, self._mid)}), float)
-        arg = (1.0 if fwd else -1.0) * (
-            lp + 0.5 * z * z + 0.5 * numpy.log(2.0 * numpy.pi)
-        )
-        return _ms(numpy.where(ok, numpy.exp(arg), numpy.nan), val)
+        l2p = 0.5 * (numpy.where(ok, z, 0.0) ** 2 + numpy.log(2.0 * numpy.pi))
+        ex = numpy.exp((1 if fwd else -1) * (lp + l2p))
+        return _ms(numpy.where(ok, ex, numpy.nan), val)
 
     def jacobian(self, maps):
         return self._jac(maps[self._inputvar], True)
@@ -3251,19 +3249,19 @@ class PriorProbit(BaseTransform):
             dom = (float(d[f"min-{v}"]), float(d[f"max-{v}"]))
             ex = {o: float(d[o]) for o in ("dim", f"{v}_mean", f"{v}_var") if o in d}
             skip += [f"min-{v}", f"max-{v}", "prior_type", *ex]
-            pt = d.get("prior_type", "uniform")
-            add["distribution"] = D.distribs[pt](**{v: dom}, **ex)
+            dc = D.distribs[d.get("prior_type", "uniform")]
+            add["distribution"] = dc(**{v: dom}, **ex)
         elif "distribution" not in add:
             ps = cp.get_subsections("prior")
-            sub = next((u for u in ps if v in u.split(VARARGS_DELIM)), None)
-            if not sub:
+            if not (sub := next((u for u in ps if v in u.split(VARARGS_DELIM)), None)):
                 raise ValueError(f"No bounds or [prior-*] found for '{v}'")
             dc = D.distribs[g("prior", "name", sub)]
             add["distribution"] = dc.from_config(cp, "prior", sub)
         return super(PriorProbit, cls).from_config(cp, section, outputs, skip, add)
 
 
-ProbitToPrior = _inv_cls(PriorProbit, "ProbitToPrior", _var_is_input=False)
+ProbitToPrior = _inv_cls(PriorProbit, "ProbitToPrior")
+ProbitToPrior._var_is_input = False
 
 
 class Mass1Mass2ToMchirpDelta(BaseTransform):
@@ -3285,13 +3283,16 @@ class Mass1Mass2ToMchirpDelta(BaseTransform):
         vs = (conversions.mchirp_from_mass1_mass2(a, b), (a - b) / (a + b))
         return _out(self, maps, self._ko, vs, r, (a > 0) & (b > 0))
 
+    def _mt(self, mc, de):
+        df = numpy.abs(de) if self.mirror else de
+        return (mc > 0) & (numpy.abs(de) < 1), df, mc * (0.25 * (1 - df * df)) ** -0.6
+
     @_q
     def inverse_transform(self, maps):
         r, (mc, de) = _in(maps, self._ko)
-        ok, df = (mc > 0) & (numpy.abs(de) < 1), numpy.abs(de) if self.mirror else de
-        mt = mc * numpy.power(0.25 * (1.0 - df * df), -3.0 / 5.0)
-        vs = (0.5 * (1 + df) * mt, 0.5 * (1 - df) * mt)
-        return _out(self, maps, self._ki, vs, r, ok)
+        ok, df, mt = self._mt(mc, de)
+        ko = (0.5 * (1 + df) * mt, 0.5 * (1 - df) * mt)
+        return _out(self, maps, self._ki, ko, r, ok)
 
     @_q
     def jacobian(self, maps):
@@ -3303,8 +3304,7 @@ class Mass1Mass2ToMchirpDelta(BaseTransform):
     @_q
     def inverse_jacobian(self, maps):
         r, (mc, de) = _in(maps, self._ko)
-        ok, df = (mc > 0) & (numpy.abs(de) < 1), numpy.abs(de) if self.mirror else de
-        mt = mc * numpy.power(0.25 * (1.0 - df * df), -3.0 / 5.0)
+        ok, _, mt = self._mt(mc, de)
         ij = numpy.where(ok, -(mt * mt) / (2.0 * mc), numpy.nan)
         return _ms(ij * (0.5 if self.mirror else 1.0), *r)
 
@@ -3318,49 +3318,54 @@ class CartesianSpinToSphericalBall(BaseTransform):
     name = "cartesian_spin_to_spherical_ball"
 
     def __init__(self, radial_mode="chi3", rmax=1.0, **kw):
-        if radial_mode not in ("chi3", "tanh") or (rm := float(rmax)) <= 0.0:
+        if radial_mode not in ("chi3", "linear", "tanh") or (rm := float(rmax)) <= 0.0:
             raise ValueError("Invalid radial_mode or non-positive rmax")
         self.radial_mode, self.rmax = radial_mode, rm
         sp = "x=spin1x,y=spin1y,z=spin1z,radial=spin1_u,"
         _bind(self, f"{sp}polar=spin1_costheta,azimuthal=spin1_phi", 3, kw)
 
+    def _ok_inv(self, u, mu, phi):
+        ok = (u >= 0.0) & (numpy.abs(mu) <= 1.0) & (phi >= 0.0) & (phi < 2.0 * numpy.pi)
+        return ok if self.radial_mode == "tanh" else ok & (u <= 1.0)
+
     @_q
     def transform(self, maps):
-        np, rm, c3 = numpy, self.rmax, self.radial_mode == "chi3"
+        np, rm, md = numpy, self.rmax, self.radial_mode
         r, (x, y, z) = _in(maps, self._ki)
         chi = np.sqrt(x * x + y * y + z * z)
-        ok = (chi <= rm) if c3 else (chi < rm)
-        ur = (chi / rm) ** 3 if c3 else np.arctanh(np.where(ok, chi / rm, 0.0))
+        ok, q = (chi < rm) if md == "tanh" else (chi <= rm), chi / rm
+        ur = q**3 if md == "chi3" else (q if md == "linear" else np.arctanh(q))
         mu = np.where(chi > 0.0, np.clip(z / chi, -1.0, 1.0), 0.0)
         vs = (ur, mu, np.arctan2(y, x) % (2 * np.pi))
         return _out(self, maps, self._ko, vs, r, ok)
 
     @_q
     def inverse_transform(self, maps):
-        np, rm, c3 = numpy, self.rmax, self.radial_mode == "chi3"
+        np, rm, md = numpy, self.rmax, self.radial_mode
         r, (u, mu, phi) = _in(maps, self._ko)
-        ok = (u >= 0.0) & (np.abs(mu) <= 1.0) & (u <= 1.0 if c3 else True)
-        chi = rm * (np.cbrt(np.maximum(u, 0.0)) if c3 else np.tanh(np.maximum(u, 0.0)))
-        st = np.sqrt(np.maximum(0.0, 1.0 - mu * mu))
+        ok, up = self._ok_inv(u, mu, phi), np.maximum(u, 0.0)
+        c = np.cbrt(up) if md == "chi3" else (up if md == "linear" else np.tanh(up))
+        chi, st = rm * c, np.sqrt(np.maximum(0.0, 1.0 - mu * mu))
         vs = (chi * st * np.cos(phi), chi * st * np.sin(phi), chi * mu)
         return _out(self, maps, self._ki, vs, r, ok)
 
     @_q
     def jacobian(self, maps):
-        np, rm, c3 = numpy, self.rmax, self.radial_mode == "chi3"
+        np, rm, md = numpy, self.rmax, self.radial_mode
         r, (x, y, z) = _in(maps, self._ki)
         c2 = x * x + y * y + z * z
-        den = rm * c2 * (1.0 - c2 / (rm * rm))
-        j = (-3.0 / rm**3) if c3 else np.where(c2 == 0.0, -np.inf, -1.0 / den)
-        return _ms(np.where(c2 <= rm * rm if c3 else c2 < rm * rm, j, np.nan), *r)
+        ok = (c2 < rm * rm) if md == "tanh" else (c2 <= rm * rm)
+        den = rm * c2 * (1.0 if md == "linear" else (1.0 - c2 / (rm * rm)))
+        j = (-3.0 / rm**3) if md == "chi3" else np.where(c2 == 0.0, -np.inf, -1.0 / den)
+        return _ms(np.where(ok, j, numpy.nan), *r)
 
     @_q
     def inverse_jacobian(self, maps):
-        np, rm, c3 = numpy, self.rmax, self.radial_mode == "chi3"
-        r, (u, mu) = _in(maps, self._ko[:2])
-        ok = (u >= 0.0) & (np.abs(mu) <= 1.0) & (u <= 1.0 if c3 else True)
-        ij = -(rm**3) / 3.0 if c3 else -(rm**3) * np.tanh(u) ** 2 / np.cosh(u) ** 2
-        return _ms(np.where(ok, ij, np.nan), *r)
+        np, rm, md = numpy, self.rmax, self.radial_mode
+        r, (u, mu, phi) = _in(maps, self._ko)
+        f = 1 / 3 if md == "chi3" else (u * u if md == "linear" else np.tanh(u) ** 2)
+        ij = -(rm**3) * (f / np.cosh(u) ** 2 if md == "tanh" else f)
+        return _ms(np.where(self._ok_inv(u, mu, phi), ij, numpy.nan), *r)
 
 
 SphericalBallToCartesianSpin = _inv_cls(
@@ -3428,15 +3433,9 @@ transforms = {
     SSBToLISA.name: SSBToLISA,
     LISAToGEO.name: LISAToGEO,
     GEOToLISA.name: GEOToLISA,
-    Mass1Mass2ToTau0Tau3.name: Mass1Mass2ToTau0Tau3,
-    Tau0Tau3ToMass1Mass2.name: Tau0Tau3ToMass1Mass2,
-    PriorProbit.name: PriorProbit,
-    ProbitToPrior.name: ProbitToPrior,
-    Mass1Mass2ToMchirpDelta.name: Mass1Mass2ToMchirpDelta,
-    MchirpDeltaToMass1Mass2.name: MchirpDeltaToMass1Mass2,
-    CartesianSpinToSphericalBall.name: CartesianSpinToSphericalBall,
-    SphericalBallToCartesianSpin.name: SphericalBallToCartesianSpin,
 }
+for _t in _NEW:
+    transforms[_t.name] = _t
 
 # standard CBC transforms: these are transforms that do not require input
 # arguments; they are typically used in CBC parameter estimation to transform

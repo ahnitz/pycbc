@@ -29,6 +29,7 @@ a relative binning likelihood for parameter estimation.
 import itertools
 import logging
 import math
+import time
 from dataclasses import make_dataclass
 
 import numpy  # noqa: ICN001
@@ -900,6 +901,7 @@ class Relative(DistMarg, BaseGaussianNoise):
         return float(u * sh - 0.5 * u * u * hh)
 
     def _setup_mode_relbin(self, eps, explicit_mp, mcfg):
+        t_s0 = time.perf_counter()
         np, ctg, red = numpy, numpy.ascontiguousarray, numpy.add.reduceat
         self.ifos = ifos = tuple(self.data.keys())
         self.det = {i: Detector(i) for i in ifos}
@@ -1093,6 +1095,7 @@ class Relative(DistMarg, BaseGaussianNoise):
                     kw_rq["d_bounds" if k == "dist_bounds" else k] = v
             dp = getattr(self, "dist_prior", None) or me.get("distance")
             self.extrinsic_marg = JointMarg(self, tc_b, dist_prior=dp, **kw_rq)
+        self._setup_time_s = float(time.perf_counter() - t_s0)
 
     def _extract_jmodes(self, freqs, params):
         kw = dict(self.static_params, **params)
@@ -1164,9 +1167,8 @@ class Relative(DistMarg, BaseGaussianNoise):
                 b0h, b1h = t0_c[c2].conj().T, t1_c[c2].conj().T
                 for d in range(n_ifo):
                     v0, v1, v2 = (b[d, c1, c2][None] for b in (b0, b1, b2))
-                    b_roq[d, c1, c2] = blk = (a0 * v0 + a1 * v1) @ b0h + (
-                        a0 * v1 + a1 * v2
-                    ) @ b1h
+                    m1 = (a0 * v0 + a1 * v1) @ b0h
+                    b_roq[d, c1, c2] = blk = m1 + (a0 * v1 + a1 * v2) @ b1h
                     if c1 != c2:
                         b_roq[d, c2, c1] = blk.conj().T
         self._w_roq, self._w_pk, self._b_roq = w_roq, w_pk, b_roq
@@ -1179,9 +1181,7 @@ class Relative(DistMarg, BaseGaussianNoise):
             raise RuntimeError("eval_extrinsic_marg requires mode_decomposition + rqmc")
         was, self._eim_active = self._eim_active, bool(use_eim and self._eim_active)
         try:
-            return self.extrinsic_marg.marginalize(
-                params, z_int=z_int, return_cache=return_cache
-            )
+            return self.extrinsic_marg.marginalize(params, z_int, return_cache)
         finally:
             self._eim_active = was
 
@@ -1213,8 +1213,9 @@ class Relative(DistMarg, BaseGaussianNoise):
                 r = st.r_edges[k]
                 v = r if eim else st.r0[k]
                 dk = np.real(v.conj() @ (br @ v) if eim else np.sum(v * v.conj() * br))
-                z = wp @ (r if eim else r.astype(np.complex64))
-                num = float(np.max(np.real(z * np.conj(z))))
+                num = float(
+                    np.max(np.abs(wp @ (r if eim else r.astype(np.complex64))) ** 2)
+                )
                 rho2 += num / max(float(dk), 1e-30) * wt
         return float(0.5 * rho2 - 4.0 * math.log(max(math.sqrt(max(rho2, 0.0)), 1.0)))
 

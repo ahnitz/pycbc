@@ -127,15 +127,10 @@ def _sample_t_mix(mus, chols, weights, nu, u_mat):
 
 def _scramble_logz(lws, r_scr, n_per):
     """Compute combined logZ and empirical Sobol scramble SE."""
-    rs = lws.reshape(r_scr, n_per)
-    lrs = np.array(
-        [
-            float(logsumexp(r[m]) - math.log(n_per))
-            if np.any(m := np.isfinite(r))
-            else -np.inf
-            for r in rs
-        ]
-    )
+    rs, lrs = lws.reshape(r_scr, n_per), np.full(r_scr, -np.inf)
+    for j, r in enumerate(rs):
+        if np.any(m := np.isfinite(r)):
+            lrs[j] = float(logsumexp(r[m]) - math.log(n_per))
     if not np.any(ok := np.isfinite(lrs)):
         return -np.inf, 0.0
     lz = float(logsumexp(lrs[ok]) - math.log(r_scr))
@@ -273,6 +268,10 @@ class GamesNextSampler(BaseSampler):
         uc = getattr(em, "update_conditional_proposal", None)
         p_fa = m.prior_rvs(size=max(n_a, 64))
         iv = np.column_stack([np.asarray(p_fa[p], float) for p in self.sampling_params])
+        for tr in getattr(m.sampling_transforms, "sampling_transforms", ()):
+            if getattr(tr, "mirror", False) and tr._outputs[1] in self.sampling_params:
+                k = self.sampling_params.index(tr._outputs[1])
+                iv[:, k] *= self._rng.choice((-1.0, 1.0), len(iv))
         if len(sv := self._matchedfilter_seeds(iv)):
             iv = np.vstack([sv, iv])
         init_v = iv[:n_a]
@@ -426,17 +425,20 @@ class GamesNextSampler(BaseSampler):
                 samp.update(m.sampling_transforms.apply(dict(samp), inverse=True))
             if all(recs[i] is not None for i in idx):
                 for k in recs[idx[0]]:
-                    samp.setdefault(
-                        k, np.array([float(recs[i][k]) for i in idx], float)
-                    )
+                    vs = [float(recs[i][k]) for i in idx]
+                    samp.setdefault(k, np.array(vs, float))
             self._samples = samp
+        t_run = float(time.perf_counter() - t0)
+        t_mod = float(getattr(m, "_setup_time_s", 0.0))
         self._telemetry = dict(
             ess=_ess(wn) if len(wn) else 0.0,
             pareto_k=_pareto_k(wn) if len(wn) else 0.0,
             n_likelihood_evals=int(self._n_likelihood_evals),
             n_tier0_evals=int(self._n_tier0_evals),
             exact_verify_mode=mode,
-            wall_time_s=float(time.perf_counter() - t0),
+            wall_model_setup_s=t_mod,
+            wall_time_s=t_run,
+            wall_sampling_s=t_mod + t_run,
             fallback_to_mode_a=bool(fb),
         )
 
