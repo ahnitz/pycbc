@@ -210,26 +210,29 @@ class GamesNextSampler(BaseSampler):
         finally:
             m._keep_rqmc_cache, m._current_z_int = prev, None
 
+    def _wf_params(self):
+        m, wt = self.model, self.model.waveform_transforms
+        return apply_transforms(m.current_params, wt, False) if wt else m.current_params
+
     def _eval_tier0(self, vec):
         m = self.model
         m.update(**self._to_dict(vec))
         if not np.isfinite(logp := float(m.logprior)):
             return -np.inf, -np.inf
-        ps = m.current_params
-        if wt := m.waveform_transforms:
-            ps = apply_transforms(ps, wt, False)
         try:
             self._n_tier0_evals += 1
-            return logp, float(m.eval_tier0_loglr(ps))
+            return logp, float(m.eval_tier0_loglr(self._wf_params()))
         except FailedWaveformError:
             return logp, -np.inf
 
     def _matchedfilter_seeds(self, init_vecs):
         m, sp_names = self.model, self.sampling_params
         empty = np.empty((0, len(sp_names)), float)
-        req = ("data", "psds", "fid_params")
-        md = getattr(m, "mode_decomposition", False)
-        if not (self.use_matchedfilter_scan and md and all(hasattr(m, a) for a in req)):
+        if not self.use_matchedfilter_scan or not getattr(
+            m, "mode_decomposition", False
+        ):
+            return empty
+        if not all(hasattr(m, a) for a in ("data", "psds", "fid_params")):
             return empty
         d0 = next(iter(m.data.values()))
         df, n_f = float(d0.delta_f), len(d0)
@@ -240,10 +243,7 @@ class GamesNextSampler(BaseSampler):
         cand_ps, spectra = [], []
         for vec in init_vecs[: min(16, len(init_vecs))]:
             m.update(**self._to_dict(vec))
-            ps = m.current_params
-            if wt := m.waveform_transforms:
-                ps = apply_transforms(ps, wt, False)
-            p = dict(m.static_params, **ps)
+            p = dict(m.static_params, **self._wf_params())
             p.update(approximant=m.approximant, inclination=0.0, coa_phase=0.0)
             p.setdefault("distance", getattr(m, "reference_distance", 1.0))
             try:
@@ -270,6 +270,7 @@ class GamesNextSampler(BaseSampler):
         """Run Round-0 + Student-t AMIS rounds, conditional cos(theta_jn), and EIM."""
         d, m, n_a = len(self.sampling_params), self.model, self.n_amis_samples
         df_s, em = self.df_student, getattr(m, "extrinsic_marg", None)
+        uc = getattr(em, "update_conditional_proposal", None)
         p_fa = m.prior_rvs(size=max(n_a, 64))
         iv = np.column_stack([np.asarray(p_fa[p], float) for p in self.sampling_params])
         if len(sv := self._matchedfilter_seeds(iv)):
@@ -312,12 +313,9 @@ class GamesNextSampler(BaseSampler):
                     blw.append(lw_i)
                     if cth is not None:
                         hist_c.append((vec, cth, lw_i))
-                    if (
-                        r_idx < 0
-                        and use_t0
-                        and np.isfinite(ll0 := self._eval_tier0(vec)[1])
-                    ):
-                        offs.append((ll1, ll1 - ll0))
+                    if r_idx < 0 and use_t0:
+                        if np.isfinite(ll0 := self._eval_tier0(vec)[1]):
+                            offs.append((ll1, ll1 - ll0))
             if r_idx < 0 and not b_rows:
                 b_rows = [(v, 0.0, 0.0) for v in init_v[: min(n_b, max(8, d + 2))]]
             if r_idx < 0 and offs:
@@ -336,19 +334,23 @@ class GamesNextSampler(BaseSampler):
                 ]
                 n_tot = sum(nr for nr, _ in r_props)
                 hlw = hlpi_l - (logsumexp(np.stack(pts, 0), 0) - math.log(n_tot))
-                lz_est = float(
-                    logsumexp(hlw if r_idx < 0 else blw) - math.log(max(n_b, 1))
-                )
+                lz_src = hlw if r_idx < 0 else blw
+                lz_est = float(logsumexp(lz_src) - math.log(max(n_b, 1)))
                 mus, chols, weights = _fit_student_em(hx, hlw, self.n_mix, df_s)
-                if em is not None and len(hist_c) >= 8:
-                    upd = em.update_conditional_proposal
-                    upd(*map(np.array, zip(*hist_c, strict=True)))
+                if uc is not None and len(hist_c) >= 8:
+                    uc(*map(np.array, zip(*hist_c, strict=True)))
         if self.use_eim_roq and getattr(m, "mode_decomposition", False):
-            ord_i = np.argsort(hlw)[::-1][: min(40, len(hx))]
-            cal = []
-            for i in ord_i:
-                m.update(**self._to_dict(hx[i]))
-                cal.append(dict(m.current_params))
+            hi = np.argsort(hlw)[::-1]
+            band = hi[hlw[hi] >= float(hlw[hi[0]]) - 10.0]
+            if len(band) < min(12, len(hi)):
+                band = hi[: min(40, len(hi))]
+            elif len(band) > 40:
+                sel = band[10:][np.linspace(0, len(band) - 11, 30, dtype=int)]
+                band = np.concatenate([band[:10], sel])
+            cal = [
+                (m.update(**self._to_dict(hx[i])), dict(self._wf_params()))[1]
+                for i in band
+            ]
             m.build_eim_roq(cal, max_rank=self.max_rank)
         return mus, chols, weights
 
@@ -385,11 +387,18 @@ class GamesNextSampler(BaseSampler):
                 n_aud = min(len(ok_w), max(50, self.exact_verify_audit_samples))
                 cdf = np.cumsum(w_ok / float(np.sum(w_ok)))
                 u = (self._rng.random() + np.arange(n_aud)) / n_aud
-                m._eim_active, dls = False, []
+                em, dls = getattr(m, "extrinsic_marg", None), []
                 try:
                     for i in ok_w[np.clip(np.searchsorted(cdf, u), 0, len(ok_w) - 1)]:
-                        if np.isfinite(ll_ex := self._eval_tier1(vecs[i])[0]):
-                            dls.append(ll_ex - lls[i])
+                        rs = None if em is None else em._rng.bit_generator.state
+                        m._eim_active = False
+                        ll_ex = self._eval_tier1(vecs[i])[0]
+                        if em is not None:
+                            em._rng.bit_generator.state = rs
+                        m._eim_active = True
+                        ll_im = lls[i] if rs is None else self._eval_tier1(vecs[i])[0]
+                        if np.isfinite(ll_ex) and np.isfinite(ll_im):
+                            dls.append(ll_ex - ll_im)
                 finally:
                     m._eim_active = True
                 if dls:
@@ -417,8 +426,9 @@ class GamesNextSampler(BaseSampler):
                 samp.update(m.sampling_transforms.apply(dict(samp), inverse=True))
             if all(recs[i] is not None for i in idx):
                 for k in recs[idx[0]]:
-                    v = np.array([float(recs[i][k]) for i in idx], float)
-                    samp.setdefault(k, v)
+                    samp.setdefault(
+                        k, np.array([float(recs[i][k]) for i in idx], float)
+                    )
             self._samples = samp
         self._telemetry = dict(
             ess=_ess(wn) if len(wn) else 0.0,
@@ -436,13 +446,11 @@ class GamesNextSampler(BaseSampler):
                 fp.write_random_state()
             fp.write_raw_samples(self._samples)
             fp.write_logevidence(float(self.log_evidence), float(self.log_evidence_err))
-            for k, v in self._telemetry.items():
-                fp.attrs[k] = v
+            fp.attrs.update(self._telemetry)
 
     def finalize(self):
-        for fn in (self.checkpoint_file, self.backup_file):
-            if fn:
-                self.write_results(fn, write_rs=True)
+        for fn in filter(None, (self.checkpoint_file, self.backup_file)):
+            self.write_results(fn, write_rs=True)
 
     checkpoint = finalize
 

@@ -33,15 +33,9 @@ class TwoModeBananaModel(BaseModel):
 
     def _loglikelihood(self):
         x, y = float(self.current_params["x"]), float(self.current_params["y"])
-        bs = [
-            -0.5
-            * (
-                ((x + s * 1.8) / 0.35) ** 2
-                + ((y - s * 0.3 * (x + s * 1.8) ** 2) / 0.28) ** 2
-            )
-            for s in (1.0, -1.0)
-        ]
-        return float(logsumexp(bs) - math.log(4 * math.pi * 0.35 * 0.28))
+        b1 = -0.5 * (((x + 1.8) / 0.35) ** 2 + ((y - 0.3 * (x + 1.8) ** 2) / 0.28) ** 2)
+        b2 = -0.5 * (((x - 1.8) / 0.35) ** 2 + ((y + 0.3 * (x - 1.8) ** 2) / 0.28) ** 2)
+        return float(logsumexp([b1, b2]) - math.log(4 * math.pi * 0.35 * 0.28))
 
     def eval_tier0_loglr(self, params):
         x, y = float(params["x"]), float(params["y"])
@@ -68,10 +62,6 @@ def _bbh_cfg(with_st=True):
     cp = WorkflowConfigParser()
     cp.remove_section("environment")
     rk = "mass1 mass2 tc ra dec polarization inclination coa_phase distance".split()
-    st = (
-        "; [sampling_params]; mass1,mass2=mchirp,delta; "
-        "[sampling_transforms-mchirp+delta]; name=mass1_mass2_to_mchirp_delta"
-    )
     ap = "H1:aLIGOZeroDetHighPower L1:aLIGOZeroDetHighPower"
     cfg = (
         f"[data]; instruments=H1 L1; trigger-time=0; analysis-start-time=-2; "
@@ -95,9 +85,12 @@ def _bbh_cfg(with_st=True):
         "name=uniform_power_law; dim=3; min-distance=50; max-distance=2000; "
         "[sampler]; name=games_next; n_amis_rounds=1; n_amis_samples=32; "
         "n_prod_samples=64; n_scrambles=4; exact_verify_audit_samples=24"
-        + (st if with_st else "")
-    ).replace("; ", "\n")
-    cp.read_string(cfg)
+    )
+    st = (
+        "; [sampling_params]; mass1,mass2=mchirp,delta; "
+        "[sampling_transforms-mchirp+delta]; name=mass1_mass2_to_mchirp_delta"
+    )
+    cp.read_string((cfg + (st if with_st else "")).replace("; ", "\n"))
     return cp, data, psds, inj
 
 
@@ -107,8 +100,7 @@ class TestGamesNext(unittest.TestCase):
         m = TwoModeBananaModel(["x", "y"], prior=pr)
         kw = json.loads(
             '{"n_amis_rounds":4,"n_amis_samples":256,"n_prod_samples":1024,'
-            '"n_scrambles":8,"n_mix":8,"russian_roulette":true,'
-            '"exact_verify_mode":"none","seed":11}'
+            '"n_scrambles":8,"n_mix":8,"russian_roulette":true,"seed":11}'
         )
         smp = gn.GamesNextSampler(m, **kw)
         smp.run()
@@ -120,8 +112,8 @@ class TestGamesNext(unittest.TestCase):
         mus, chs, wts = gn._fit_student_em(x0, lw0, 4, 4.0)
         re, me = [], []
         rk = json.loads(
-            '{"n_amis_rounds":3,"n_amis_samples":128,"n_prod_samples":512,'
-            '"n_scrambles":8,"russian_roulette":false,"exact_verify_mode":"none"}'
+            '{"n_amis_rounds":3,"n_amis_samples":128,'
+            '"n_prod_samples":512,"n_scrambles":8,"russian_roulette":false}'
         )
         for sd in range(6):
             sr = gn.GamesNextSampler(m, seed=100 + sd, **rk)
@@ -157,6 +149,7 @@ class TestGamesNext(unittest.TestCase):
         self.assertLess(np.max(np.abs(r_mf["z_peaks"] - r_np["z_peaks"])), 1e-2)
         self.assertAlmostEqual(float(np.sum(r_mf["sky_probs"])), 1.0, places=6)
         self.assertGreaterEqual(len(r_mf["fiducial_anchors"]), 2)
+        self.assertTrue(r_mf["cos_theta_peak"] > 0 and r_np["cos_theta_peak"] > 0)
 
     def test_eim_roq_and_mode_b_fallback(self):
         cp, data, psds, inj = _bbh_cfg(with_st=False)
@@ -165,18 +158,17 @@ class TestGamesNext(unittest.TestCase):
         cal = [
             {"mass1": 36 + a, "mass2": 29 + b}
             for a in (-1, -0.3, 0.3, 1)
-            for b in (-0.8, -0.25, 0.25, 0.8)
+            for b in (-0.8, 0.0, 0.8)
         ]
         ok_t0 = np.isfinite(rb.eval_tier0_loglr(p_t))
         self.assertTrue(ok_t0 and rb.build_eim_roq(cal, max_rank=48, tol=1e-6))
         u = rb.reference_distance / inj["distance"]
         ex = (p_t, inj["ra"], inj["dec"], inj["polarization"], inj["tc"])
-        rb._eim_active = True
-        s1, h1 = rb.sh_hh_at_phase(*rb.evaluate_harmonics(*ex), inj["coa_phase"])
-        rb._eim_active = False
-        s2, h2 = rb.sh_hh_at_phase(*rb.evaluate_harmonics(*ex), inj["coa_phase"])
-        d_ex = (u * s1 - 0.5 * u * u * h1) - (u * s2 - 0.5 * u * u * h2)
-        self.assertLess(abs(d_ex), 1e-3)
+        res = []
+        for rb._eim_active in (True, False):
+            s, h = rb.sh_hh_at_phase(*rb.evaluate_harmonics(*ex), inj["coa_phase"])
+            res.append(u * s - 0.5 * u * u * h)
+        self.assertLess(abs(res[0] - res[1]), 1e-3)
         rb._eim_active, rs = True, rb.extrinsic_marg._rng.bit_generator.state
         ll_r, _ = rb.eval_extrinsic_marg(p_t, use_eim=True)
         rb.extrinsic_marg._rng.bit_generator.state = rs
@@ -184,15 +176,10 @@ class TestGamesNext(unittest.TestCase):
         self.assertLess(abs(ll_r - ll_x), 1e-3)
         orig_b = rb.build_eim_roq
 
-        def _corrupt(cp_cal, **kw):
-            ok = orig_b(cp_cal, **kw)
-            rb._b_roq *= 25.0
-            return ok
-
-        rb.build_eim_roq = _corrupt
+        rb.build_eim_roq = lambda c, **kw: (orig_b(c, **kw), rb._b_roq.__imul__(25))[0]
         skw = json.loads(
-            '{"n_amis_rounds":1,"n_amis_samples":32,"n_prod_samples":64,'
-            '"n_scrambles":4,"use_matchedfilter_scan":false,"exact_verify_audit_samples":32,"seed":7}'
+            '{"n_amis_rounds":1,"n_amis_samples":32,"n_prod_samples":64,"n_scrambles":4,'
+            '"use_matchedfilter_scan":false,"exact_verify_audit_samples":32,"seed":7}'
         )
         smp = gn.GamesNextSampler(rb, **skw)
         smp.run()
@@ -207,14 +194,13 @@ class TestGamesNext(unittest.TestCase):
             smp.run()
             smp.finalize()
             with DynestyFile(smp.checkpoint_file, "r") as fp:
-                ks = (
-                    "ess pareto_k n_likelihood_evals n_tier0_evals "
-                    "exact_verify_mode wall_time_s fallback_to_mode_a"
-                )
+                ks = "ess pareto_k n_likelihood_evals n_tier0_evals exact_verify_mode"
+                ks += " wall_time_s fallback_to_mode_a"
                 ok_a = all(k in fp.attrs for k in ks.split())
                 self.assertTrue(np.isfinite(fp.attrs["log_evidence"]) and ok_a)
-                rks = "mass1 mass2 mchirp delta ra".split()
-                post = fp.read_raw_samples(rks, seed=1)
+                post = fp.read_raw_samples(
+                    "mass1 mass2 mchirp delta ra".split(), seed=1
+                )
                 self.assertTrue(
                     len(post["mass1"]) > 0 and np.all(np.isfinite(post["ra"]))
                 )

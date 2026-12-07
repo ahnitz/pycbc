@@ -2502,7 +2502,7 @@ def hierarchical_bank_scan(
         sig2[di] = np.maximum(4.0 * df * (h_a2 @ inv_p), 1e-30)
         ad = np.where(np.isfinite(a0 := np.asarray(fd[ifo], complex)[:n_f]), a0, 0.0)
         ph = 2j * math.pi * freqs * (t0_w - float(getattr(fd[ifo], "epoch", 0)))
-        d_w[di] = ad * inv_p * np.exp(ph) * (4.0 * df / n_t)
+        d_w[di] = ad * inv_p * np.exp(ph) * (4.0 * df)
     hu = np.where(ok_a[None] & np.isfinite(h_mat), h_mat, 0.0)
     dsc = max(float(np.max(np.abs(d_w))), 1e-300)
     hsc = np.maximum(np.max(np.abs(hu), 1), 1e-300)
@@ -2538,7 +2538,7 @@ def hierarchical_bank_scan(
     il = np.clip(np.rint(tc_dt / dt).astype(int), 0, n_w - 1)
     z_sky = np.stack([z_dt[di, best_t, il[di]] for di in range(n_ifo)], 0)
     cth_g = np.array([-0.9, -0.45, 0.0, 0.45, 0.9])[:, None, None]
-    w_s = 0.5 * (1.0 + cth_g**2) * fp_p[None] - 1j * cth_g * fc_p[None]
+    w_s = 0.5 * (1.0 + cth_g**2) * fp_p[None] + 1j * cth_g * fc_p[None]
     nw = np.maximum(np.sum(np.abs(w_s) ** 2, 1), 1e-12)[:, None]
     ll_tc = 0.5 * np.abs(np.einsum("cix,itx->ctx", w_s, z_sky)) ** 2 / nw
     ll_pix = logsumexp(ll_tc, axis=(0, 1))

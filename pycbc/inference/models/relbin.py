@@ -1202,7 +1202,8 @@ class Relative(DistMarg, BaseGaussianNoise):
         thi = (me.tc_max if me else 0.15) + 0.04 - min(ep.values())
         glo = max(0, math.floor((tlo - self.t_rel_min) / self.dt_g))
         ghi = min(self.n_t - 1, math.ceil((thi - self.t_rel_min) / self.dt_g))
-        sl = slice(glo, ghi + 1, max(1, (ghi - glo + 1) // max(int(n_pts), 8)))
+        n_s = (ghi - glo + 1) // max(int(n_pts), 8)
+        sl = slice(glo, ghi + 1, max(1, min(int(round(0.001 / self.dt_g)), n_s)))
         ks = (kd,) if kn is None else (kd, kn)
         wt, rho2 = 1.0 if st.is_aligned_single_stream else 0.5, 0.0
         for di, ifo in enumerate(self.ifos):
