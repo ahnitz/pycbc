@@ -35,11 +35,8 @@ def _row_logsumexp(arr):
 
 def _pl_logpdf(ln0, pwr, d0, d1):
     def log_pdf(d):
-        da = np.asarray(d, dtype=np.float64)
-        ok = (da >= d0) & (da <= d1) & (da > 0.0)
-        out = np.full_like(da, -np.inf)
-        out[ok] = ln0 if pwr == 0.0 else ln0 + pwr * np.log(da[ok])
-        return out
+        ok = ((da := np.asarray(d, float)) >= d0) & (da <= d1) & (da > 0.0)
+        return np.where(ok, ln0 if pwr == 0.0 else ln0 + pwr * np.log(da), -np.inf)
 
     return log_pdf
 
@@ -75,19 +72,18 @@ def _resolve_distance_spec(
     a0 = trap(da, la) if trap else np.sum(0.5 * (da[1:] + da[:-1]) * np.diff(la))
     if (area := float(a0)) <= 0.0 or not np.isfinite(area):
         raise ValueError("dist_density must have positive finite integral")
-    da, l0, l1 = da / area, la[0], la[-1]
-    d0, d1 = float(l0 if dmin is None else dmin), float(l1 if dmax is None else dmax)
+    da, d0 = da / area, float(la[0] if dmin is None else dmin)
+    d1 = float(la[-1] if dmax is None else dmax)
 
-    def _tab(d):
-        a = np.asarray(d, float)
-        itp = np.interp(a, la, da, 0.0, 0.0)
-        ok = (a >= d0) & (a <= d1) & (itp > 0.0)
-        return np.where(ok, np.log(np.maximum(itp, 1e-300)), -np.inf)
+    def tab(d):
+        ok = ((a := np.asarray(d, float)) >= d0) & (a <= d1)
+        y = np.interp(a, la, da, 0.0, 0.0)
+        return np.where(ok & (y > 0.0), np.log(np.maximum(y, 1e-300)), -np.inf)
 
-    return _tab, d0, d1, None
+    return tab, d0, d1, None
 
 
-def _gl_seg(sh, hh, da, db, gx, glw, log_pdf, phase, u_mode=False):
+def _gl_seg(sh, hh, da, db, gx, glw, lp, phase, u_mode=False):
     a, b = (da, db) if u_mode else (np.log(da), np.log(db))
     m, h = 0.5 * (a + b)[:, None], 0.5 * (b - a)[:, None]
     arg = m + h * gx[None]
@@ -95,8 +91,8 @@ def _gl_seg(sh, hh, da, db, gx, glw, log_pdf, phase, u_mode=False):
     lwn = np.log(h * (dn * dn if u_mode else dn)) + glw[None]
     u = arg if u_mode else 1.0 / dn
     x = np.abs(sh[:, None]) * u if phase else None
-    ll = (x + np.log(i0e(x)) if phase else sh[:, None] * u) - 0.5 * hh[:, None] * u * u
-    return _row_logsumexp(ll + log_pdf(dn) + lwn)
+    ll = x + np.log(i0e(x)) if phase else sh[:, None] * u
+    return _row_logsumexp(ll - 0.5 * hh[:, None] * u * u + lp(dn) + lwn)
 
 
 def _gl_python(s, h, dr, d0, d1, lp, ph, ts):
@@ -123,14 +119,12 @@ def _gl_python(s, h, dr, d0, d1, lp, ph, ts):
         v2 = _gl_seg(sp[br], hp[br], dm, d_lo[br], _X16, _LOG_W16, lp, ph)
         res[br] = np.logaddexp(v1, v2)
     if np.any(m := nt & (d_hi > d0 * (1 + 1e-12))):
-        o = np.full(int(np.sum(m)), d0)
         res[m] = np.logaddexp(
-            res[m], _gl_seg(sp[m], hp[m], o, d_hi[m], _X8, _LOG_W8, lp, ph)
+            res[m], _gl_seg(sp[m], hp[m], d0, d_hi[m], _X8, _LOG_W8, lp, ph)
         )
     if np.any(m := nt & (d_lo < d1 * (1 - 1e-12))):
-        o = np.full(int(np.sum(m)), d1)
         res[m] = np.logaddexp(
-            res[m], _gl_seg(sp[m], hp[m], d_lo[m], o, _X8, _LOG_W8, lp, ph)
+            res[m], _gl_seg(sp[m], hp[m], d_lo[m], d1, _X8, _LOG_W8, lp, ph)
         )
     out[pos] = res
     return out
@@ -182,8 +176,8 @@ def _choose_n_phi(c, q, mo, n_phi=None, rho_max=None):
             hm = np.maximum(_q_irfft(q, nc).min(axis=-1), 1e-300)
             qm = np.sum(np.arange(1, m + 1, dtype=float) * np.abs(q[..., m + 1 :]), -1)
         rho_max = float(np.max((sb + qm) / np.sqrt(np.maximum(hm, 1e-300))))
-    n_lo = max(64.0, 16.0 * max(float(rho_max), 1.0), 2.0 * mo + 2.0)
-    return 1 << math.ceil(math.log2(n_lo))
+    np_v = max(64.0, 16.0 * max(float(rho_max), 1.0), 2 * mo + 2)
+    return 1 << math.ceil(math.log2(np_v))
 
 
 def phase_grid_from_harmonics(c_n, q_n, n_phi=None, rho_max=None):
@@ -215,25 +209,21 @@ def marginalize_phase_distance_fft(
 ):
     """Exact spectral ``phi_0`` FFT + bin pruning + composite GL ``d_L`` integral."""
     ts, res = kw.pop("tail_snr_threshold", 10.0), _resolve_distance_spec(**kw)
-    lp, d0, d1 = res[:3]
+    lp, (d0, d1), dr = res[0], res[1:3], float(dref)
     is_s = np.ndim(c_n) == 1 and np.ndim(q_n) == 1
     sg, hg, n = phase_grid_from_harmonics(c_n, q_n, n_phi, rho_max)
-    s2, h2, nb, dr = sg.reshape(-1, n), hg.reshape(-1, n), sg.size // n, float(dref)
+    s2, h2, nb = sg.reshape(-1, n), hg.reshape(-1, n), sg.size // n
     su, hu, u0 = s2 * dr, h2 * (dr * dr), 1.0 / d1
-    hs = np.maximum(hu, 1e-300)
-    uc = np.clip(su / hs, u0, 1.0 / d0)
+    uc = np.clip(su / (hs := np.maximum(hu, 1e-300)), u0, 1.0 / d0)
     sd = np.minimum(d1 - d0, math.sqrt(2.0 * math.pi) / (np.sqrt(hs) * uc * uc))
     lpk = su * uc - 0.5 * hu * uc * uc + lp(1.0 / uc) + np.log(np.maximum(sd, 1e-300))
-    ltl = su * u0 - 0.5 * hu * u0 * u0 + float(lp(d1)) + math.log(d1 - d0)
-    le = np.maximum(lpk, ltl)
+    le = np.maximum(lpk, u0 * (su - 0.5 * hu * u0) + float(lp(d1)) + math.log(d1 - d0))
     keep = le >= (le.max(axis=1, keepdims=True) - float(prune_delta))
     if np.any(emp := ~np.any(keep, axis=1)):
         keep[emp, le[emp].argmax(axis=1)] = True
     ri, ci = np.nonzero(keep)
     ld = marginalize_distance_gl(s2[ri, ci], h2[ri, ci], dr, 0, ts, _resolved_prior=res)
-    st = np.zeros(nb, dtype=np.intp)
-    if nb > 1:
-        st[1:] = np.cumsum(keep.sum(axis=1)[:-1])
+    st = np.r_[0, np.cumsum(keep.sum(axis=1)[:-1])] if nb > 1 else np.zeros(1, np.intp)
     rm = np.maximum.reduceat(ld, st)
     out = rm + np.log(np.add.reduceat(np.exp(ld - rm[ri]), st)) - math.log(n)
     return float(out[0]) if is_s else out.reshape(sg.shape[:-1])

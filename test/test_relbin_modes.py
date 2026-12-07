@@ -12,7 +12,7 @@ from pycbc.detector import Detector
 from pycbc.inference.models.marg_fast import marginalize_phase_distance_fft
 from pycbc.inference.models.relbin import Relative
 from pycbc.psd import aLIGOZeroDetHighPower
-from pycbc.types import FrequencySeries
+from pycbc.types import Array, FrequencySeries
 from pycbc.waveform import get_fd_waveform, get_fd_waveform_sequence
 from pycbc.waveform.waveform_modes import (
     get_fd_waveform_mode_sequence,
@@ -47,14 +47,15 @@ def _make_network_data(
     wf_kw = dict(inj_params)
     wf_kw.update(
         approximant=approximant,
-        delta_f=df,
+        sample_points=Array(freqs[mask]),
         f_lower=f_lower,
-        f_final=f_upper,
         distance=1.0,
     )
-    hp1, hc1 = get_fd_waveform(**wf_kw)
-    hp1_arr = hp1.numpy()[:n_len]
-    hc1_arr = hc1.numpy()[:n_len]
+    hp1, hc1 = get_fd_waveform_sequence(**wf_kw)
+    hp1_arr = np.zeros(n_len, dtype=np.complex128)
+    hc1_arr = np.zeros(n_len, dtype=np.complex128)
+    hp1_arr[mask] = hp1.numpy()
+    hc1_arr[mask] = hc1.numpy()
 
     h_sq = 0.0
     for det_name in dets:
@@ -66,10 +67,8 @@ def _make_network_data(
         h_sq += 4.0 * df * float(np.sum(np.abs(h_det[mask]) ** 2 / psd_arr[mask]))
     dist_true = float(np.sqrt(h_sq) / snr_target)
 
-    wf_kw["distance"] = dist_true
-    hp_t, hc_t = get_fd_waveform(**wf_kw)
-    hp_arr = hp_t.numpy()[:n_len]
-    hc_arr = hc_t.numpy()[:n_len]
+    hp_arr = hp1_arr / dist_true
+    hc_arr = hc1_arr / dist_true
 
     data_fs = {}
     psd_fs = {}

@@ -297,8 +297,10 @@ class DistMarg:
         self.marginalize_extrinsic_rqmc = str_to_bool(marginalize_extrinsic_rqmc)
         seed_rq = None if extrinsic_rqmc_seed is None else int(extrinsic_rqmc_seed)
         self.extrinsic_rqmc_opts = {
-            "n_rqmc": int(extrinsic_rqmc_samples), "n_tc": int(extrinsic_rqmc_tc_nodes),
-            "defensive_frac": float(extrinsic_rqmc_defensive), "seed": seed_rq,
+            "n_rqmc": int(extrinsic_rqmc_samples),
+            "n_tc": int(extrinsic_rqmc_tc_nodes),
+            "defensive_frac": float(extrinsic_rqmc_defensive),
+            "seed": seed_rq,
         }
         self.marginalized_extrinsic_priors, self._rqmc_marg_params = {}, []
         if self.marginalize_extrinsic_rqmc:
@@ -1918,9 +1920,7 @@ class DistMarg:
             names += list(self.marginalize_vector_params)
             if rqmc:
                 ps = ("tc", "ra", "dec", "polarization", "inclination")
-                names += [
-                    p for p in ps if p in self._rqmc_marg_params and p not in names
-                ]
+                names += [p for p in ps if p in {*self._rqmc_marg_params} - {*names}]
         if "distance" in levels and self.distance_marginalization:
             names.append("distance")
         if "phase" in levels and (self.marginalize_phase or rqmc):
