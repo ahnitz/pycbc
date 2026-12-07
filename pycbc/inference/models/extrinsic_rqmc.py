@@ -335,7 +335,7 @@ class JointExtrinsicMarginalizer:
         return nh, logsumexp(lp, axis=0), regs[ibest][0]
 
     def _draw_sky_d2(self, u0, u1, order, t_pk, sig_t, r2pk, st, _muc):
-        wd, ep, m_pts = self.defensive_frac, self.rb.data_epochs, len(u0)
+        wd, ep, m_pts = max(self.defensive_frac, 0.06), self.rb.data_epochs, len(u0)
         fh, k = max(self.rb._f_het, 40.0), tuple(order[:2])
         if k not in self._geom_cache:
             b01 = self.loc[k[0]] - self.loc[k[1]]
@@ -358,11 +358,11 @@ class JointExtrinsicMarginalizer:
         wtr = np.tile(self._wt(nrng)[0], (1, 2))
         th3 = np.repeat(np.arccos([-0.65, 0.65]), naz)
         scr_d2 = self._screen_marg(st, th3, wtr, zr3).reshape(2, naz)
-        ant = 0.80 * logsumexp(scr_d2, axis=0)
-        ea, wdf = np.exp(np.clip(ant - float(np.max(ant)), -12.0, 0.0)), max(wd, 0.08)
+        ant = 0.65 * logsumexp(scr_d2, axis=0)
+        ea, wdf = np.exp(np.clip(ant - float(np.max(ant)), -12.0, 0.0)), wd
         ea = 0.2 * np.roll(ea, -1) + 0.6 * ea + 0.2 * np.roll(ea, 1)
         waz = (1.0 - wdf) * (ea / np.sum(ea)) + wdf / naz
-        caz, wc = np.cumsum(waz), 0.90 * (1.0 - wd)
+        caz, wc = np.cumsum(waz), 0.88 * (1.0 - wd)
         nh, mc = np.empty((3, m_pts), float), u0 < (1.0 - wd)
         if np.any(mc):
             um, swc = u0[mc], 1.0 - wd - wc
@@ -377,7 +377,7 @@ class JointExtrinsicMarginalizer:
             nh[:, ~mc] = _iso_nhat((u0[~mc] - (1.0 - wd)) / wd, u1[~mc])
         mua, phi_az = np.clip(dh @ nh, -1.0, 1.0), np.arctan2(vv @ nh, uv @ nh)
         ba = np.clip(np.floor((phi_az % (2.0 * math.pi)) / daz).astype(int), 0, naz - 1)
-        qmu = 0.90 * _tn(mua, mus, sc, -1, 1, 1) + 0.10 * _tn(mua, mus, sw, -1, 1, 1)
+        qmu = 0.88 * _tn(mua, mus, sc, -1, 1, 1) + 0.12 * _tn(mua, mus, sw, -1, 1, 1)
         qp = (1.0 - wd) * qmu * (waz[ba] / daz) + wd / (4.0 * math.pi)
         sel = []
         for idx in np.argsort(ant)[::-1]:
@@ -420,12 +420,13 @@ class JointExtrinsicMarginalizer:
                 ]
                 mixs.append((((1 - wd) * pw, (1 - wd) * nw), tuple(ms), tuple(ss), wd))
                 continue
-            ic = min(max(int(np.argmax(ell)), 1), 13)
+            ipk = int(np.argmax(ell))
+            ic = min(max(ipk, 1), 13)
             d2 = float(ell[ic - 1] - 2 * ell[ic] + ell[ic + 1])
             d1 = float(0.5 * (ell[ic + 1] - ell[ic - 1]))
             mu = float(np.sum(w15 * _CTH_15))
-            sig = max(0.04, 1.5 * math.sqrt(float(np.sum(w15 * (_CTH_15 - mu) ** 2))))
-            if d2 < -1e-6:
+            sig = max(0.04, 1.45 * math.sqrt(float(np.sum(w15 * (_CTH_15 - mu) ** 2))))
+            if 0 < ipk < 14 and d2 < -1e-6:
                 mu = float(np.clip(_CTH_15[ic] - (d1 / d2) * dc, -0.995, 0.995))
                 sig = min(0.65, max(0.035, 1.35 / math.sqrt(-d2 / (dc * dc))))
             sw = min(0.65, max(0.20, 3.0 * sig))
@@ -472,7 +473,7 @@ class JointExtrinsicMarginalizer:
                 lq_sky, nh_pk = np.log(w1[pi] / ar), nh[:, int(np.argmax(w1[pi]))]
             wd = self.defensive_frac
             if nh_pk.ndim == 2:
-                mixs = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.08))
+                mixs = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.12))
                 sec = np.argmax(nh_pk.T @ nh, axis=0)
                 cth, lp_c = np.empty_like(u2, float), np.empty_like(u2, float)
                 for k, mx in enumerate(mixs):
