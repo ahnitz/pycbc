@@ -206,10 +206,7 @@ class JointExtrinsicMarginalizer:
         self.dets = getattr(rb, "det", None) or {i: Detector(i) for i in self.ifos}
         self.gmst = float(next(iter(self.dets.values())).gmst_estimate(self.tc_center))
         self.loc = {i: np.asarray(self.dets[i].location, float) for i in self.ifos}
-        self._geom_cache, self._max_q_m = {}, rb._max_q_m
-        me = max(1, math.ceil(math.log2(max(self.n_rqmc, 2))))
-        ub = qmc.Sobol(d=5, scramble=False).random_base2(me)[: self.n_rqmc]
-        self._sobol_rev = _bitrev32((ub * 4294967296.0).astype(np.uint32))
+        self._geom_cache, self._max_q_m, self._sobol_cache = {}, rb._max_q_m, {}
         self._cond_active, self._cond_sig_c, self._d1_sky = False, 0.45, {}
         self._cond_mu_int = self._cond_mu_ext = self._cond_b = None
         self._sky_cache = self._cond_tc_peak = None
@@ -219,12 +216,17 @@ class JointExtrinsicMarginalizer:
         fp, fx, dt = _patterns(self.dets, nh)
         return np.array([0.5 * (fp[d] + 1j * fx[d]) for d in self.ifos]), dt
 
-    def _next_sobol(self):
+    def _next_sobol(self, n_rqmc=None):
+        n = self.n_rqmc if n_rqmc is None else int(n_rqmc)
+        if n not in self._sobol_cache:
+            me = max(1, math.ceil(math.log2(max(n, 2))))
+            ub = qmc.Sobol(d=5, scramble=False).random_base2(me)[:n]
+            self._sobol_cache[n] = _bitrev32((ub * 4294967296.0).astype(np.uint32))
         rng, two, one = self._rng, np.uint32(2), np.uint32(1)
         s = rng.integers(0, 2**32, size=(1, 5), dtype=np.uint32)
         m1, m2 = rng.integers(0, 2**31, size=(2, 1, 5), dtype=np.uint32) * two + one
         with np.errstate(over="ignore"):
-            x = self._sobol_rev + s
+            x = self._sobol_cache[n] + s
             for sh, m in ((5, m1), (11, m2)):
                 x = (x ^ (x << np.uint32(sh))) * m
             x ^= x << np.uint32(7)
@@ -512,18 +514,25 @@ class JointExtrinsicMarginalizer:
             mixs.append(((1.0 - wd - 0.08, 0.08), (mu, mu), (min(0.65, sig), sw), wd))
         return mixs if nh_pk.ndim == 2 else mixs[0]
 
-    def _draw_3d_extrinsics(self, u, tpk, st, r2p, z_int=None, state=None):
+    def _draw_3d_extrinsics(
+        self, u, tpk, st, r2p, z_int=None, state=None, fixed_cos_theta_jn=None
+    ):
         u0, u1, u2 = u[:, 0], u[:, 1], u[:, 2]
         cmin, cmax = self.cos_incl_min, self.cos_incl_max
+        fix_c = None if fixed_cos_theta_jn is None else float(fixed_cos_theta_jn)
         vol = (self.ra_max - self.ra_min) * (self.sin_dec_max - self.sin_dec_min)
         if sum(r2p.values()) < 4.0:
-            nh, cth = _iso_nhat(u0, u1), cmin + u2 * (cmax - cmin)
-            lq3 = np.full(len(u0), -math.log(4.0 * math.pi * (cmax - cmin)), float)
+            nh = _iso_nhat(u0, u1)
+            cv = 1.0 if fix_c is not None else (cmax - cmin)
+            cth = cmin + u2 * cv if fix_c is None else np.full(len(u0), fix_c, float)
+            lq3 = np.full(len(u0), -math.log(4.0 * math.pi * cv), float)
         else:
             order = sorted(self.ifos, key=lambda d: -r2p[d])
             r2_tot = max(sum(r2p.values()), 1.0)
             f_obs = {d: r2p[d] / r2_tot for d in self.ifos}
             muc, sigc = self._predict_cos_th(z_int)
+            if fix_c is not None:
+                muc = fix_c
             ag, mix_cold = (u0, u1, order, tpk, st, r2p), None
             if self.n_ifo >= 3 and r2p[order[2]] >= 16.0:
                 a4 = (*ag, f_obs, r2_tot, muc, state)
@@ -552,33 +561,36 @@ class JointExtrinsicMarginalizer:
                 cds = np.sqrt(np.maximum(1.0 - sds * sds, 0.0))
                 nh = np.array([cds * np.cos(lons), cds * np.sin(lons), sds])
                 lq_sky, nh_pk = np.log(w1[pi] / ar), nh[:, int(np.argmax(w1[pi]))]
-            wd = self.defensive_frac
-            sw_c, sc_c = min(0.55, max(0.10, 4.0 * sigc)), self._sky_cache
-            if muc is not None and (nh_pk.ndim == 1 or sigc < 0.35):
-                mx = ((1.0 - wd - 0.05, 0.05), (muc, muc), (sigc, sw_c), wd)
-                cth, lp_c = _mix_sample_logp(u2, *mx, cmin, cmax)
-            elif nh_pk.ndim == 2:
-                if not (sc_c and sc_c.get("kind") == 2 and sc_c.get("mixs")):
-                    mxs = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.12))
-                    pk = [np.array([m[i] for m in mxs], float) for i in range(3)]
-                    v_m = (*pk, float(mxs[0][3]))
-                    if sc_c and sc_c.get("kind") == 2:
-                        sc_c["mixs"] = v_m
-                else:
-                    v_m = sc_c["mixs"]
-                wa_m, ma_m, sa_m, wd_m = v_m
-                sec = np.argmax(nh_pk.T @ nh, axis=0)
-                wv = (wa_m[sec, 0], wa_m[sec, 1])
-                mv, sv = (ma_m[sec, 0], ma_m[sec, 1]), (sa_m[sec, 0], sa_m[sec, 1])
-                cth, lp_c = _mix_sample_logp(u2, wv, mv, sv, wd_m, cmin, cmax)
+            if fix_c is not None:
+                cth, lq3 = np.full(len(u0), fix_c, float), lq_sky
             else:
-                mix = mix_cold or (sc_c and sc_c.get("mix1"))
-                if mix is None:
-                    mix = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.08))
-                    if sc_c is not None:
-                        sc_c["mix1"] = mix
-                cth, lp_c = _mix_sample_logp(u2, *mix, cmin, cmax)
-            lq3 = lq_sky + lp_c
+                wd = self.defensive_frac
+                sw_c, sc_c = min(0.55, max(0.10, 4.0 * sigc)), self._sky_cache
+                if muc is not None and (nh_pk.ndim == 1 or sigc < 0.35):
+                    mx = ((1.0 - wd - 0.05, 0.05), (muc, muc), (sigc, sw_c), wd)
+                    cth, lp_c = _mix_sample_logp(u2, *mx, cmin, cmax)
+                elif nh_pk.ndim == 2:
+                    if not (sc_c and sc_c.get("kind") == 2 and sc_c.get("mixs")):
+                        mxs = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.12))
+                        pk = [np.array([m[i] for m in mxs], float) for i in range(3)]
+                        v_m = (*pk, float(mxs[0][3]))
+                        if sc_c and sc_c.get("kind") == 2:
+                            sc_c["mixs"] = v_m
+                    else:
+                        v_m = sc_c["mixs"]
+                    wa_m, ma_m, sa_m, wd_m = v_m
+                    sec = np.argmax(nh_pk.T @ nh, axis=0)
+                    wv = (wa_m[sec, 0], wa_m[sec, 1])
+                    mv, sv = (ma_m[sec, 0], ma_m[sec, 1]), (sa_m[sec, 0], sa_m[sec, 1])
+                    cth, lp_c = _mix_sample_logp(u2, wv, mv, sv, wd_m, cmin, cmax)
+                else:
+                    mix = mix_cold or (sc_c and sc_c.get("mix1"))
+                    if mix is None:
+                        mix = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.08))
+                        if sc_c is not None:
+                            sc_c["mix1"] = mix
+                    cth, lp_c = _mix_sample_logp(u2, *mix, cmin, cmax)
+                lq3 = lq_sky + lp_c
         dec = np.arcsin(np.clip(nh[2], -1.0, 1.0))
         ra = (np.arctan2(nh[1], nh[0]) + self.gmst) % (2.0 * math.pi)
         ok_b = (
@@ -587,7 +599,8 @@ class JointExtrinsicMarginalizer:
             & (dec >= self.dec_min)
             & (dec <= self.dec_max)
         )
-        lpi3 = np.where(ok_b, -math.log(vol * (cmax - cmin)), -np.inf)
+        c_vol = 1.0 if fix_c is not None else (cmax - cmin)
+        lpi3 = np.where(ok_b, -math.log(vol * c_vol), -np.inf)
         return ra, dec, nh, cth, lpi3, lq3
 
     def _tc_center_width(self, dte, t_pk, sig_t, r2pk):
@@ -604,10 +617,24 @@ class JointExtrinsicMarginalizer:
         tc_s = np.clip(num / np.maximum(den, 1e-30), self.tc_min, self.tc_max)
         return tc_s, 1.0 / np.sqrt(np.maximum(si, 1.0))
 
-    def marginalize(self, params, z_int=None, return_cache=False):
-        """Evaluate joint 7D marginalized log-likelihood ratio via 5D RQMC."""
-        st, ep = self.rb.prepare_intrinsic(params), self.rb.data_epochs
-        u = self._next_sobol()
+    def marginalize(
+        self,
+        params,
+        z_int=None,
+        return_cache=False,
+        fixed_u=None,
+        fixed_cos_theta_jn=None,
+        state=None,
+        n_rqmc=None,
+    ):
+        """Evaluate joint 7D (or 6D at fixed cos_theta_jn) marginalized logL."""
+        st = self.rb.prepare_intrinsic(params) if state is None else state
+        ep = self.rb.data_epochs
+        u = (
+            self._next_sobol(n_rqmc)
+            if fixed_u is None
+            else np.ascontiguousarray(fixed_u, float)
+        )
         t0, tp_e = (
             self.tc_min - 0.045 - max(ep.values()),
             self.tc_max + 0.045 - min(ep.values()),
@@ -621,7 +648,7 @@ class JointExtrinsicMarginalizer:
         else:
             tpk, sigt, r2pk = self.rb.dominant_snr_peaks(st, t0, tp_e)
         ra, dec, nh, cth, lpi3, lq3 = self._draw_3d_extrinsics(
-            u, tpk, sigt, r2pk, z_int, st
+            u, tpk, sigt, r2pk, z_int, st, fixed_cos_theta_jn
         )
         m_pts, (wt, dte) = len(ra), self._wt(nh)
         tc_s, sn = self._tc_center_width(dte, tpk, sigt, r2pk)

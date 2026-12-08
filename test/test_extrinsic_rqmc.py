@@ -439,6 +439,38 @@ class TestExtrinsicRQMC(unittest.TestCase):
             rb.marginalize_extrinsic_rqmc, rb.marginalize_phase = True, mp
             self.assertLess(abs(rec["loglr"] - exact), 1e-5, name)
 
+    def test_eval_extrinsic_marg_crn_fixed_costh_and_state(self):
+        from scipy.special import logsumexp
+
+        bbh = dict(mass1=35.0, mass2=28.0, spin1x=0.15, spin1y=-0.05, spin1z=0.25)
+        bbh.update(spin2z=-0.15, inclination=0.65, coa_phase=1.1)
+        rb, ev = _rq("IMRPhenomXPHM", bbh, dict(bbh), 20.0, 512.0, 8.0, 35.0)
+        em, st = rb.extrinsic_marg, rb.prepare_intrinsic(ev)
+        u = em._next_sobol(128)
+        v1 = rb.eval_extrinsic_marg(ev, fixed_u=u)[0]
+        self.assertEqual(v1, rb.eval_extrinsic_marg(None, state=st, fixed_u=u)[0])
+        z7 = float(
+            np.mean([rb.eval_extrinsic_marg(ev, n_rqmc=256)[0] for _ in range(4)])
+        )
+        cs, ws = np.polynomial.legendre.leggauss(16)
+        kw = dict(state=st, n_rqmc=128)
+        rs = [rb.eval_extrinsic_marg(ev, fixed_cos_theta_jn=float(c), **kw) for c in cs]
+        l6 = np.array([r[0] for r in rs]) + np.log(0.5 * ws)
+        self.assertGreater(min(r[1]["vess"] for c, r in zip(cs, rs) if c > 0.5), 2.0)
+        self.assertLess(abs(float(logsumexp(l6)) - z7), 0.05)
+        em._sky_cache = None
+        t6 = time.perf_counter()
+        _, cc = rb.eval_extrinsic_marg(
+            ev, fixed_cos_theta_jn=0.5, **kw, return_cache=True
+        )
+        dt6 = time.perf_counter() - t6
+        em._sky_cache = None
+        t7 = time.perf_counter()
+        rb.eval_extrinsic_marg(ev, **kw)
+        self.assertLess(dt6, time.perf_counter() - t7)
+        rec = em.reconstruct_extrinsic(ev, cc, rng=np.random.default_rng(7))
+        self.assertAlmostEqual(math.cos(rec["theta_jn"]), 0.5, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1241,13 +1241,31 @@ class Relative(DistMarg, BaseGaussianNoise):
         self._eim_cal_bounds, self._eim_active = cb, True
         return True
 
-    def eval_extrinsic_marg(self, params, z_int=None, return_cache=False, use_eim=True):
-        """Evaluate joint 7D extrinsic marginalization (optionally exact)."""
+    def eval_extrinsic_marg(
+        self,
+        params,
+        z_int=None,
+        return_cache=False,
+        use_eim=True,
+        fixed_u=None,
+        fixed_cos_theta_jn=None,
+        state=None,
+        n_rqmc=None,
+    ):
+        """Evaluate joint 7D (or 6D at fixed cos_theta_jn) extrinsic marginalization."""
         if not (self.mode_decomposition and self.marginalize_extrinsic_rqmc):
             raise RuntimeError("eval_extrinsic_marg requires mode_decomposition + rqmc")
         was, self._eim_active = self._eim_active, bool(use_eim and self._eim_active)
         try:
-            return self.extrinsic_marg.marginalize(params, z_int, return_cache)
+            return self.extrinsic_marg.marginalize(
+                params,
+                z_int=z_int,
+                return_cache=return_cache,
+                fixed_u=fixed_u,
+                fixed_cos_theta_jn=fixed_cos_theta_jn,
+                state=state,
+                n_rqmc=n_rqmc,
+            )
         finally:
             self._eim_active = was
 
