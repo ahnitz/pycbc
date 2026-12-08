@@ -184,15 +184,26 @@ def _ylm_m2_terms(el, em):
     return tuple((c(r), 2 * el + 2 - em - 2 * r, 2 * r + em - 2) for r in rs)
 
 
-def _ylm_m2_eval(tmap, modes, th):
+def _ylm_m2_mat(modes):
+    ts = [_ylm_m2_terms(el, em) for el, em in modes]
+    ps = sorted({(a, b) for t in ts for _, a, b in t})
+    C = numpy.zeros((len(ps), len(modes)), numpy.complex128)
+    idx = {p: i for i, p in enumerate(ps)}
+    for j, t in enumerate(ts):
+        for c, a, b in t:
+            C[idx[(a, b)], j] += c
+    return numpy.array([a for a, _ in ps]), numpy.array([b for _, b in ps]), C
+
+
+def _ylm_m2_eval(mat, th):
+    aa, ba, C = mat
+    mp = max(int(aa.max()), int(ba.max())) if len(aa) else 0
     sh, ch = numpy.sin(0.5 * th), numpy.cos(0.5 * th)
-    mp = max((max(a, b) for ts in tmap.values() for _, a, b in ts), default=0)
-    sp, cp = [numpy.ones_like(th, float)], [numpy.ones_like(th, float)]
-    for _ in range(mp):
-        sp.append(sp[-1] * sh)
-        cp.append(cp[-1] * ch)
-    vals = {lm: sum(c * cp[a] * sp[b] for c, a, b in ts) for lm, ts in tmap.items()}
-    return numpy.array([vals[lm] for lm in modes], dtype=numpy.complex128).T
+    sh, ch = numpy.sin(0.5 * th), numpy.cos(0.5 * th)
+    sp, cp = numpy.ones((2, mp + 1, len(th)), float)
+    for k in range(mp):
+        sp[k + 1], cp[k + 1] = sp[k] * sh, cp[k] * ch
+    return (cp[aa] * sp[ba]).T @ C
 
 
 class Relative(DistMarg, BaseGaussianNoise):
@@ -1034,12 +1045,17 @@ class Relative(DistMarg, BaseGaussianNoise):
                 cgr.append((c, np.r_[sp or slice(0), sn or slice(0)]))
         self._c_psl, self._c_nsl, self._c_groups = tuple(psl), tuple(nsl), tuple(cgr)
         am, pm, nm = self.active_modes, self._pos_modes, self._neg_modes
-        p0, qt = p_pos[self._pos_idx], lambda a, b: ((a, b), (a, -b))
+        p0 = p_pos[self._pos_idx]
         self._k_dom = pm.index((2, 2)) if (2, 2) in pm else int(np.argmax(p0))
         self._k_dom_n = (np_s + nm.index((2, 2))) if (2, 2) in nm else None
-        self._ylm_terms = {q: _ylm_m2_terms(*q) for a, b in am for q in qt(a, b)}
+        self._ylm_p = _ylm_m2_mat(pm)
+        self._ylm_pm = _ylm_m2_mat([(el, -em) for el, em in pm]) if al else None
+        self._ylm_n = _ylm_m2_mat(nm) if (not al and nn_s) else None
         self._rows_p = ctg([em + 4 for _, em in pm], np.int64)
         self._rows_n = self._rows_p if al else ctg([-em + 4 for _, em in nm], np.int64)
+        e9 = np.eye(9, dtype=np.complex128)
+        self._sc_p = e9[self._rows_p]
+        self._sc_n = e9[self._rows_n] if (al or nn_s) else None
         self._max_q_m = 8 if (not al and any(el == 4 for el, _ in am)) else 4
         ppk, pnk, nc = p0, p_neg[self._neg_idx], self.n_carriers
         pk_all = np.argsort(ppk if (al or not nn_s) else np.r_[ppk, pnk])
@@ -1079,15 +1095,23 @@ class Relative(DistMarg, BaseGaussianNoise):
         for di, i in enumerate(self.ifos):
             self._w_ab[i] = wab_all[di * nc : (di + 1) * nc]
         cd, n_e = int(self.stream_carrier[self._k_dom]), len(self.f_edges)
-        t0_i = np.unique(np.linspace(0, n_e - 1, min(48, n_e), dtype=int))
+        b0d = np.maximum(b0[:, cd, cd].real, 0)
+        cdf = np.r_[0.0, np.cumsum(np.sqrt(np.maximum(b0d.sum(0), 1e-30)))]
+        qs = np.searchsorted(cdf / max(cdf[-1], 1e-30), np.linspace(0, 1, 96))
+        t0_i = np.arange(n_e) if n_e <= 96 else np.unique(np.r_[0, qs, n_e - 1])
         self._t0_idx, self._f_t0 = t0_i, ctg(self.f_edges[t0_i], np.float64)
         self._inv_c_t0 = ctg(self.inv_carriers_edges[cd, t0_i], np.complex128)
-        mid = 0.5 * (t0_i[:-1] + t0_i[1:]) if len(t0_i) > 1 else np.empty(0)
-        pe = np.eye(len(t0_i), dtype=complex)[np.searchsorted(mid, np.arange(n_e))]
-        bb = np.searchsorted(mid, np.arange(self.n_bins) + 0.5)
+        pe = np.eye(len(t0_i), dtype=complex)
+        if 1 < len(t0_i) < n_e:
+            fk = self._f_t0
+            ih = np.clip(np.searchsorted(fk, self.f_edges, "right"), 1, len(t0_i) - 1)
+            dfk = np.maximum(fk[ih] - fk[ih - 1], 1e-30)
+            tf = np.clip((self.f_edges - fk[ih - 1]) / dfk, 0.0, 1.0)
+            pe = np.zeros((n_e, len(t0_i)), complex)
+            pe[np.arange(n_e), ih - 1], pe[np.arange(n_e), ih] = 1.0 - tf, tf
         self._w_t0 = ctg(np.stack([self._w_ab[i][cd] @ pe for i in self.ifos], 0))
-        b0d = np.maximum(b0[:, cd, cd].real, 0)
-        self._b_t0 = ctg(np.stack([np.bincount(bb, r, len(t0_i)) for r in b0d], 0))
+        pem = 0.5 * (pe[:-1].real + pe[1:].real)
+        self._b_t0 = ctg(np.stack([r @ pem for r in b0d], 0))
         tlo, thi = tc_b[0] - 0.04 - max(self.data_epochs.values()), tc_b[1] + 0.04
         thi -= min(self.data_epochs.values())
         glo = max(0, math.floor((tlo - self.t_rel_min) / self.dt_g))
@@ -1220,18 +1244,19 @@ class Relative(DistMarg, BaseGaussianNoise):
     def _ensure_m_stack(self, state):
         if state.m_stack is None:
             np, is_eim = numpy, state.r0 is None
-            k_s = state.r_edges.shape[0]
+            k_s, cg = state.r_edges.shape[0], self._c_groups
             m = np.empty((len(self.ifos), k_s, k_s), np.complex128)
-            re, r0, r1, cg = state.r_edges, state.r0, state.r1, self._c_groups
+            re, r0, r1 = state.r_edges, state.r0, state.r1
             grp = [
-                (c, re[s], None, s) if is_eim else (c, r0[s], r1[s], s) for c, s in cg
+                (c, re[s], np.conj(re[s].T), s) if is_eim else (c, r0[s], r1[s], s)
+                for c, s in cg
             ]
             b0, b1, b2 = self._b0_all, self._b1_all, self._b2_all
             for i, (c1, ga, g1a, sa) in enumerate(grp):
                 for j in range(i, len(grp)):
                     c2, gb, g1b, sb = grp[j]
                     if is_eim:
-                        blk = (ga[None] @ self._b_roq[:, c1, c2]) @ np.conj(gb.T)[None]
+                        blk = (ga[None] @ self._b_roq[:, c1, c2]) @ g1b[None]
                     else:
                         v0, v1, v2 = (b[:, c1, c2, None] for b in (b0, b1, b2))
                         blk = (ga[None] * v0 + g1a[None] * v1) @ np.conj(gb.T)
@@ -1375,26 +1400,25 @@ class Relative(DistMarg, BaseGaussianNoise):
     def harmonics_from_z(self, state, th, wt, z_all, compute_q=True):
         """Combine (z_all, wt, theta_jn) into (cp, cn, q0, qpn, qnp) harmonics."""
         np, al, ctg = numpy, state.is_aligned_single_stream, numpy.ascontiguousarray
-        m_pts, ntc = z_all.shape[1], z_all.shape[2]
+        m_pts = z_all.shape[1]
         np_s, nn_s = self.n_pos_streams, self.n_neg_streams
-        ap, an = np.zeros((m_pts, ntc, 9), complex), np.zeros((m_pts, ntc, 9), complex)
-        pm, nm = self._pos_modes, self._neg_modes
-        yp_a = _ylm_m2_eval(self._ylm_terms, pm, th)
+        pm = self._pos_modes
+        yp_a = _ylm_m2_eval(self._ylm_p, th)
         zp = np.einsum("dm,dmtr->mtr", wt, z_all[:, :, :, :np_s])
         zr = z_all if al else z_all[:, :, :, np_s:]
         zn = np.einsum("dm,dmtr->mtr", np.conj(wt), zr) if (al or nn_s) else None
         if al:
-            y_p = _ylm_m2_eval(self._ylm_terms, [(el, -em) for el, em in pm], th)
+            y_p = _ylm_m2_eval(self._ylm_pm, th)
             s_l = np.array([(-1) ** el for el, _ in pm], float)[None]
             y_n = s_l * np.conj(yp_a)
         else:
             y_p = yp_a
-            y_n = np.conj(_ylm_m2_eval(self._ylm_terms, nm, th)) if nn_s else 0
-            y_n = np.zeros((m_pts, 1), complex) if not nn_s else y_n
-        for k in range(np_s):
-            ap[:, :, self._rows_p[k]] += y_p[:, k, None] * zp[:, :, k]
-        for k in range(np_s if al else nn_s):
-            an[:, :, self._rows_n[k]] += y_n[:, k, None] * zn[:, :, k]
+            y_n = np.conj(_ylm_m2_eval(self._ylm_n, th)) if nn_s else None
+        ap = (y_p[:, None, :] * zp) @ self._sc_p
+        an = (
+            ((y_n[:, None, :] * zn) @ self._sc_n) if (al or nn_s) else np.zeros_like(ap)
+        )
+        ntc = ap.shape[1]
         cp, cn = np.empty((m_pts, ntc, 5), complex), np.empty((m_pts, ntc, 5), complex)
         cp[:, :, 0] = ap[:, :, 4] + np.conj(an[:, :, 4])
         cp[:, :, 1:] = ap[:, :, 3::-1] + np.conj(an[:, :, 5:])
