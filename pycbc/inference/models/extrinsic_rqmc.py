@@ -24,16 +24,28 @@ from scipy.stats import qmc
 import pycbc.inference.models.marg_fast as mf
 from pycbc.constants import C_SI
 from pycbc.detector import Detector
-from pycbc.inference.models.relbin_cpu import sample_psi_marg_phi_dist_c
+from pycbc.inference.models.relbin_cpu import (
+    marg_tc_phi_dist_det_c,
+    sample_psi_marg_phi_dist_c,
+)
 from pycbc.inference.models.tools import _patterns
 from pycbc.waveform.waveform_modes import j_to_source_frame
 
-_BR8 = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], np.uint8)
+_BR8, _GL_CACHE = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], np.uint8), {}
 _TH_15 = np.arccos(_CTH_15 := np.linspace(-0.99, 0.99, 15))
 _F = "intrinsic_state ra dec cos_theta_jn tc_vals psi_j log_pi3 log_q3 log_w5 "
 ExtrinsicEvaluationCache = namedtuple(
     "ExtrinsicEvaluationCache", f"{_F}cp cn q0 qpn qnp logl_sky logl_marg vess"
 )
+_F3 = "intrinsic_state ra dec cos_theta_jn psi_j tc_grid log_w_tc cp cn q0 qpn qnp "
+Extrinsic3DCache = namedtuple("Extrinsic3DCache", f"{_F3}logl_tc logl_3d")
+
+
+def _gl_rule(n):
+    if n not in _GL_CACHE:
+        x, w = np.polynomial.legendre.leggauss(n)
+        _GL_CACHE[n] = (x, np.log(w))
+    return _GL_CACHE[n]
 
 
 def _bitrev32(a):
@@ -191,7 +203,7 @@ class JointExtrinsicMarginalizer:
         )
         self._mc1 = (mp and rb.is_aligned_single_stream, is_pl, ln0, alpha, lp_tab)
         self._mc2 = (ln_d0, inv_dln)
-        self.dets = {i: Detector(i, reference_time=self.tc_center) for i in self.ifos}
+        self.dets = getattr(rb, "det", None) or {i: Detector(i) for i in self.ifos}
         self.gmst = float(next(iter(self.dets.values())).gmst_estimate(self.tc_center))
         self.loc = {i: np.asarray(self.dets[i].location, float) for i in self.ifos}
         self._geom_cache, self._max_q_m = {}, rb._max_q_m
@@ -662,15 +674,26 @@ class JointExtrinsicMarginalizer:
         vs += (cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, lsky, lmarg, vess)
         return lmarg, ExtrinsicEvaluationCache(*vs)
 
-    def reconstruct_extrinsic(self, params, cache, rng=None):
-        """Draw exact conditional 7D sample (tc, ra, dec, pol, incl, phi0, dL)."""
-        rng, c, rb = np.random.default_rng() if rng is None else rng, cache, self.rb
-        js = _norm_choice(c.logl_sky + c.log_w5, len(c.ra), rng)
-        psi_j, sj = float(c.psi_j[js]), slice(js, js + 1)
-        s2, sv = (sv := np.exp(-2j * psi_j)) * sv, sv
-        cp_s = sv * c.cp[sj] + np.conj(sv) * c.cn[sj]
+    def _reconstruct_at_psi(
+        self,
+        params,
+        cp1,
+        cn1,
+        q01,
+        qpn1,
+        qnp1,
+        psi_j,
+        tc_v,
+        ra_v,
+        dec_v,
+        cth_v,
+        a0,
+        rng,
+    ):
+        rb, sv = self.rb, np.exp(-2j * psi_j)
+        s2, cp_s = sv * sv, sv * cp1 + np.conj(sv) * cn1
         cp_s[:, 0] = np.real(cp_s[:, 0])
-        qp_s = c.q0[sj] + s2 * c.qpn[sj] + np.conj(s2) * c.qnp[sj]
+        qp_s = q01 + s2 * qpn1 + np.conj(s2) * qnp1
         dref, sc = rb.reference_distance, rb.reference_distance / rb.dist_ref
         if mp_al := self.marginalize_phase and rb.is_aligned_single_stream:
             sh_draw, hh_sel = cp_s[0, 2], float(max(np.real(qp_s[0, self._max_q_m]), 0))
@@ -691,12 +714,147 @@ class JointExtrinsicMarginalizer:
             lph = (dref / dist_d) * np.real(sh_draw * np.exp(-2j * phis))
             phi0_d = float(phis[_norm_choice(lph, 128, rng)])
             sh_sel = float(np.real(sh_draw * np.exp(-2j * phi0_d)))
-        th_jn = math.acos(min(1.0, max(-1.0, float(c.cos_theta_jn[js]))))
-        ja = (params, th_jn, phi0_d, psi_j, c.intrinsic_state.jmodes.alpha0)
-        app, pp, ud = rb.approximant, self.pol_period, dref / dist_d
-        inc_d, coa_d, pol_d = j_to_source_frame(*ja, app, pol_period=pp)
+        th_jn = math.acos(min(1.0, max(-1.0, float(cth_v))))
+        inc_d, coa_d, pol_d = j_to_source_frame(
+            params, th_jn, phi0_d, psi_j, a0, rb.approximant, pol_period=self.pol_period
+        )
+        ud = dref / dist_d
         r = float(ud * sh_sel - 0.5 * ud * ud * hh_sel)
         ks = "tc ra dec polarization inclination coa_phase distance".split()
         ks += "theta_jn psi_j phi0_j loglr".split()
-        v1 = (float(c.tc_vals[js]), float(c.ra[js]), float(c.dec[js]), pol_d, inc_d)
-        return dict(zip(ks, (*v1, coa_d, dist_d, th_jn, psi_j, phi0_d, r), strict=True))
+        vs = (float(tc_v), float(ra_v), float(dec_v), pol_d, inc_d)
+        return dict(zip(ks, (*vs, coa_d, dist_d, th_jn, psi_j, phi0_d, r), strict=True))
+
+    def reconstruct_extrinsic(self, params, cache, rng=None):
+        """Draw exact conditional 7D sample (tc, ra, dec, pol, incl, phi0, dL)."""
+        rng, c = np.random.default_rng() if rng is None else rng, cache
+        js = _norm_choice(c.logl_sky + c.log_w5, len(c.ra), rng)
+        s = slice(js, js + 1)
+        ag = (c.cp[s], c.cn[s], c.q0[s], c.qpn[s], c.qnp[s], float(c.psi_j[js]))
+        v = (c.tc_vals[js], c.ra[js], c.dec[js], c.cos_theta_jn[js])
+        return self._reconstruct_at_psi(
+            params, *ag, *v, c.intrinsic_state.jmodes.alpha0, rng
+        )
+
+    def eval_3d_marg(
+        self,
+        state,
+        ra,
+        dec,
+        cos_theta_jn,
+        psi_j,
+        tc_bounds=None,
+        n_tc=7,
+        tpk=None,
+        sigt=None,
+        r2pk=None,
+        return_cache=False,
+    ):
+        """Deterministic 3D quadrature over (tc, phi_0, d_L) at given psi_J."""
+        if isinstance(state, dict):
+            state = self.rb.prepare_intrinsic(state)
+        ra_a, dec_a, cth_a, psi_a = np.broadcast_arrays(
+            *(
+                np.atleast_1d(np.asarray(x, float)).ravel()
+                for x in (ra, dec, cos_theta_jn, psi_j)
+            )
+        )
+        k_ext, ep = len(ra_a), self.rb.data_epochs
+        tc_lo, tc_hi = (
+            (self.tc_min, self.tc_max)
+            if tc_bounds is None
+            else map(float, tc_bounds[:2])
+        )
+        tc_span = tc_hi - tc_lo
+        if tpk is None or sigt is None or r2pk is None:
+            t0 = tc_lo - 0.045 - max(ep.values())
+            t1 = tc_hi + 0.045 - min(ep.values())
+            tpk, sigt, r2pk = self.rb.dominant_snr_peaks(state, t0, t1)
+        cd, lon = np.cos(dec_a), ra_a - self.gmst
+        nh = np.array([cd * np.cos(lon), cd * np.sin(lon), np.sin(dec_a)])
+        wt, dte = self._wt(nh)
+        tc_s, sn = self._tc_center_width(dte, tpk, sigt, r2pk)
+        tc_s = np.clip(tc_s, tc_lo, tc_hi)
+        rho_net = math.sqrt(sum(r2pk.values()))
+        if rho_net < 4.0:
+            segs = [(np.full(k_ext, tc_lo), np.full(k_ext, tc_hi), max(n_tc, 12))]
+        else:
+            hw = (
+                np.maximum(6.5 * sn, 1e-4)
+                if rho_net >= 8.0
+                else np.maximum(7.5 * sn, 0.005)
+            )
+            a, b = np.maximum(tc_lo, tc_s - hw), np.minimum(tc_hi, tc_s + hw)
+            segs = [(a, tc_s, n_tc), (tc_s, b, n_tc)]
+            if rho_net < 8.0 and np.any(a > tc_lo + 1e-12):
+                segs.insert(0, (np.full(k_ext, tc_lo), a, 2))
+            if rho_net < 8.0 and np.any(b < tc_hi - 1e-12):
+                segs.append((b, np.full(k_ext, tc_hi), 2))
+        xs_l, ws_l = [], []
+        for s0, s1, ng in segs:
+            gx, glw = _gl_rule(ng)
+            mid, half = 0.5 * (s0 + s1)[:, None], 0.5 * (s1 - s0)[:, None]
+            xs_l.append(mid + half * gx[None])
+            ok_h = half > 1e-12
+            lh = np.where(ok_h, np.log(np.maximum(half, 1e-300) / tc_span), -np.inf)
+            ws_l.append(np.where(ok_h, lh + glw[None], -np.inf))
+        tc_grid = np.ascontiguousarray(np.hstack(xs_l), float)
+        log_w_tc = np.ascontiguousarray(np.hstack(ws_l), float)
+        m_tc = tc_grid.shape[1]
+        td = {i: tc_grid + dte[i][:, None] - ep[i] for i in self.ifos}
+        z_all = self.rb.eval_z_at_times(state, td)
+        th = np.arccos(np.clip(cth_a, -1.0, 1.0))
+        cp, cn, q0, qpn, qnp = self.rb.harmonics_from_z(state, th, wt, z_all, True)
+        ctg = np.ascontiguousarray
+        logl_3d, logl_tc = marg_tc_phi_dist_det_c(
+            ctg(cp.reshape(k_ext * m_tc, 5), complex),
+            ctg(cn.reshape(k_ext * m_tc, 5), complex),
+            ctg(q0, complex),
+            ctg(qpn, complex),
+            ctg(qnp, complex),
+            ctg(psi_a, float),
+            log_w_tc,
+            *self._mc0,
+            *self._mc1,
+            *self._mc2,
+        )
+        if not return_cache:
+            return logl_3d
+        return logl_3d, Extrinsic3DCache(
+            state,
+            ra_a,
+            dec_a,
+            cth_a,
+            psi_a,
+            tc_grid,
+            log_w_tc,
+            cp,
+            cn,
+            q0,
+            qpn,
+            qnp,
+            logl_tc,
+            logl_3d,
+        )
+
+    def reconstruct_3d(self, params, cache, idx, rng=None):
+        """Draw exact conditional extrinsic sample from an Extrinsic3DCache."""
+        rng, c = np.random.default_rng() if rng is None else rng, cache
+        mt = _norm_choice(c.logl_tc[idx] + c.log_w_tc[idx], c.tc_grid.shape[1], rng)
+        s = slice(idx, idx + 1)
+        ag = (
+            c.cp[idx, mt : mt + 1],
+            c.cn[idx, mt : mt + 1],
+            c.q0[s],
+            c.qpn[s],
+            c.qnp[s],
+        )
+        v = (c.tc_grid[idx, mt], c.ra[idx], c.dec[idx], c.cos_theta_jn[idx])
+        return self._reconstruct_at_psi(
+            params,
+            *ag,
+            float(c.psi_j[idx]),
+            *v,
+            c.intrinsic_state.jmodes.alpha0,
+            rng,
+        )

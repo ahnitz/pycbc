@@ -205,6 +205,7 @@ class TestExtrinsicRQMC(unittest.TestCase):
             rb.data,
             **ck,
             fiducial_params=dict(fid, **{k: rec[k] for k in ek[:4]}),
+            mode_decomposition="auto",
             marginalize_phase=False,
         )
         rx.update(**dict(ev, **{k: rec[k] for k in ek}))
@@ -247,6 +248,196 @@ class TestExtrinsicRQMC(unittest.TestCase):
             b = (10.0, 1, 1, 0.0, 2.0, z16, math.log(10.0), 1.0)
             o, p, lq = sample_psi_marg_phi_dist_c(*a, *b)
             self.assertTrue(np.all(np.isfinite(o) & np.isfinite(p) & np.isfinite(lq)))
+
+    def test_eval_3d_marg_accuracy_consistency_and_reconstruct(self):
+        from scipy.special import logsumexp
+        from scipy.stats import qmc
+        from pycbc.inference.models.extrinsic_rqmc import _gl_rule
+        from pycbc.inference.models.relbin_cpu import marg_tc_phi_dist_det_c
+
+        bns = {
+            "mass1": 1.4,
+            "mass2": 1.35,
+            "spin1z": 0.02,
+            "spin2z": -0.01,
+            "inclination": 0.45,
+            "coa_phase": 0.7,
+        }
+        bbh = {
+            "mass1": 35.0,
+            "mass2": 28.0,
+            "spin1x": 0.15,
+            "spin1y": -0.05,
+            "spin1z": 0.25,
+            "spin2x": -0.1,
+            "spin2y": 0.12,
+            "spin2z": -0.15,
+            "inclination": 0.85,
+            "coa_phase": 1.1,
+        }
+        nsbh = {
+            "mass1": 9.0,
+            "mass2": 1.4,
+            "spin1x": 0.15,
+            "spin1y": -0.05,
+            "spin1z": 0.25,
+            "spin2z": 0.01,
+            "inclination": 0.7,
+            "coa_phase": 0.5,
+        }
+        xg, lwg = _gl_rule(12)
+
+        def dense_3d(rb, p, ra, dec, cth, psi):
+            em, ep, st = rb.extrinsic_marg, rb.data_epochs, rb.prepare_intrinsic(p)
+            fs = [
+                np.linspace(
+                    max(em.tc_min, p["tc"] - w), min(em.tc_max, p["tc"] + w), 17
+                )
+                for w in (0.015, 0.002, 0.0004)
+            ]
+            e2 = np.unique(np.concatenate([np.linspace(em.tc_min, em.tc_max, 33), *fs]))
+            mids, hvs = 0.5 * (e2[:-1] + e2[1:]), 0.5 * (e2[1:] - e2[:-1])
+            ok = hvs > 1e-12
+            mids, hvs = mids[ok], hvs[ok]
+            tc_g = (mids[:, None] + hvs[:, None] * xg[None, :]).ravel()
+            lw_g = (np.log(hvs / em.tc_span)[:, None] + lwg[None, :]).ravel()
+            nh = np.array(
+                [
+                    math.cos(dec) * math.cos(ra - em.gmst),
+                    math.cos(dec) * math.sin(ra - em.gmst),
+                    math.sin(dec),
+                ]
+            )[:, None]
+            wt, dte = em._wt(nh)
+            za = rb.eval_z_at_times(
+                st, {i: tc_g[None] + dte[i][:, None] - ep[i] for i in em.ifos}
+            )
+            cp, cn, q0, qpn, qnp = rb.harmonics_from_z(
+                st, np.array([math.acos(cth)]), wt, za, True
+            )
+            ctg = np.ascontiguousarray
+            l3, _ = marg_tc_phi_dist_det_c(
+                ctg(cp[0], complex),
+                ctg(cn[0], complex),
+                ctg(q0, complex),
+                ctg(qpn, complex),
+                ctg(qnp, complex),
+                np.array([psi]),
+                lw_g[None, :],
+                *em._mc0,
+                *em._mc1,
+                *em._mc2,
+            )
+            return float(l3[0])
+
+        cases = [
+            ("TF2_BNS_mp1", "TaylorF2", bns, 30.0, 16.0, 15.0, True, 0.0, 0.82),
+            (
+                "XPHM_face25",
+                "IMRPhenomXPHM",
+                dict(bbh, inclination=0.05),
+                20.0,
+                8.0,
+                25.0,
+                False,
+                0.0,
+                0.82,
+            ),
+            (
+                "XPHM_face100",
+                "IMRPhenomXPHM",
+                dict(bbh, inclination=0.05),
+                20.0,
+                8.0,
+                100.0,
+                False,
+                0.0,
+                0.82,
+            ),
+            (
+                "XPHM_edge100",
+                "IMRPhenomXPHM",
+                dict(bbh, inclination=1.5),
+                20.0,
+                8.0,
+                100.0,
+                False,
+                0.0,
+                0.93,
+            ),
+            ("XPHM_off_0.02", "IMRPhenomXPHM", bbh, 20.0, 8.0, 25.0, False, 0.02, 0.82),
+            ("XPHM_low8.7", "IMRPhenomXPHM", bbh, 20.0, 8.0, 8.7, False, 0.0, 0.82),
+            ("XPHM_NSBH", "IMRPhenomXPHM", nsbh, 25.0, 16.0, 18.0, False, 0.0, 0.82),
+        ]
+        models = {}
+        for name, app, inj, fl, dur, snr, mp, dr, ps in cases:
+            rb, ev = _rq(app, inj, dict(inj), fl, 512.0, dur, snr, mp=mp, n_rqmc=256)
+            models[name] = (rb, ev, mp)
+            ra, dec, cth = ev["ra"] + dr, ev["dec"], math.cos(ev["inclination"])
+            v1 = float(rb.eval_3d_marg(ev, [ra], [dec], [cth], [ps])[0])
+            v2 = float(rb.eval_3d_marg(ev, [ra], [dec], [cth], [ps])[0])
+            self.assertEqual(v1, v2)
+            self.assertLess(abs(v1 - dense_3d(rb, ev, ra, dec, cth, ps)), 1e-3, name)
+
+        for name in ("TF2_BNS_mp1", "XPHM_low8.7"):
+            rb, ev, mp = models[name]
+            em, ep, st = rb.extrinsic_marg, rb.data_epochs, rb.prepare_intrinsic(ev)
+            z7 = float(np.mean([em.marginalize(ev)[0] for _ in range(8)]))
+            tpk, sigt, r2pk = rb.dominant_snr_peaks(
+                st,
+                em.tc_min - 0.045 - max(ep.values()),
+                em.tc_max + 0.045 - min(ep.values()),
+            )
+            u = qmc.Sobol(4, scramble=True, seed=99).random_base2(10)
+            ra, dec, _, cth, lpi3, lq3 = em._draw_3d_extrinsics(
+                u[:, :3], tpk, sigt, r2pk, None, st
+            )
+            l3 = rb.eval_3d_marg(
+                ev,
+                ra,
+                dec,
+                cth,
+                math.pi * u[:, 3],
+                tpk=tpk,
+                sigt=sigt,
+                r2pk=r2pk,
+                use_eim=False,
+            )
+            self.assertLess(
+                abs(float(logsumexp(l3 + lpi3 - lq3) - math.log(len(ra))) - z7),
+                0.05,
+                name,
+            )
+            _, cache = rb.eval_3d_marg(
+                ev,
+                [ev["ra"]],
+                [ev["dec"]],
+                [math.cos(ev["inclination"])],
+                [ev["polarization"]],
+                return_cache=True,
+            )
+            rec = em.reconstruct_3d(ev, cache, 0, rng=np.random.default_rng(42))
+            rb.marginalize_extrinsic_rqmc = rb.marginalize_phase = False
+            rb.update(
+                **{
+                    **ev,
+                    **{
+                        k: rec[k]
+                        for k in (
+                            "tc",
+                            "ra",
+                            "dec",
+                            "polarization",
+                            "inclination",
+                            "coa_phase",
+                            "distance",
+                        )
+                    },
+                }
+            )
+            exact = float(rb.loglr)
+            rb.marginalize_extrinsic_rqmc, rb.marginalize_phase = True, mp
+            self.assertLess(abs(rec["loglr"] - exact), 1e-5, name)
 
 
 if __name__ == "__main__":

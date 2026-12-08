@@ -880,6 +880,37 @@ class Relative(DistMarg, BaseGaussianNoise):
         out["loglikelihood"] = self.lognl + out["loglr"]
         return out
 
+    def eval_3d_marg(
+        self,
+        params,
+        ra,
+        dec,
+        cos_theta_jn,
+        psi_j,
+        tc_bounds=None,
+        n_tc=7,
+        tpk=None,
+        sigt=None,
+        r2pk=None,
+        return_cache=False,
+        use_eim=True,
+    ):
+        """Evaluate deterministic 3D marginalization over (tc, phi_0, d_L)."""
+        st = self.prepare_intrinsic(params, use_eim=use_eim)
+        return self.extrinsic_marg.eval_3d_marg(
+            st,
+            ra,
+            dec,
+            cos_theta_jn,
+            psi_j,
+            tc_bounds=tc_bounds,
+            n_tc=n_tc,
+            tpk=tpk,
+            sigt=sigt,
+            r2pk=r2pk,
+            return_cache=return_cache,
+        )
+
     def _loglr_mode_relbin(self, p):
         if self.marginalize_extrinsic_rqmc:
             wc = bool(self.reconstruct_inline or getattr(self, "_keep_rqmc_cache", 0))
@@ -1363,7 +1394,7 @@ class Relative(DistMarg, BaseGaussianNoise):
                 u_frac = ctg(gp - g0, float)
                 glo, ghi = int(np.min(g0)), int(np.max(g0)) + 15
                 cols = g0[:, None] + st_off
-                if ghi - glo < 512:
+                if ghi - glo < 2 * len(ta1) + 32:
                     gsl, st_cols = slice(glo, ghi + 1), ctg(cols - glo, np.int64)
                 else:
                     gsl, inv = np.unique(cols, return_inverse=True)
