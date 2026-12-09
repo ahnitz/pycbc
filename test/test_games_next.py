@@ -1,4 +1,4 @@
-"""Unit tests for PR 4: hierarchical_bank_scan, EIM-ROQ, and GamesNextSampler."""
+"""Unit tests for PR 4: OverlapDAG, EIM-ROQ, and GamesNextSampler."""
 
 import math  # noqa: E401
 import tempfile
@@ -12,7 +12,6 @@ from utils import parse_args_cpu_only, simple_exit
 from pycbc.detector import Detector
 from pycbc.distributions import JointDistribution, Uniform
 from pycbc.distributions import constraints as dc
-from pycbc.filter import hierarchical_bank_scan
 from pycbc.inference import models, sampler
 from pycbc.inference.io.dynesty import DynestyFile
 from pycbc.inference.io.overlap_dag import OverlapDAG, build_overlap_dag, cut_dag
@@ -22,7 +21,7 @@ from pycbc.noise.gaussian import frequency_noise_from_psd
 from pycbc.psd.analytical import aLIGOZeroDetHighPower
 from pycbc.transforms import Mass1Mass2ToMchirpDelta as MM
 from pycbc.types import FrequencySeries
-from pycbc.waveform import get_fd_waveform, get_fd_waveform_sequence
+from pycbc.waveform import get_fd_waveform
 from pycbc.workflow import WorkflowConfigParser
 
 parse_args_cpu_only("GamesNextSampler")
@@ -36,11 +35,6 @@ class TwoModeBananaModel(BaseModel):
         a = ((x + 1.8) / 0.35) ** 2 + ((y - 0.3 * (x + 1.8) ** 2) / 0.28) ** 2
         b = ((x - 1.8) / 0.35) ** 2 + ((y + 0.3 * (x - 1.8) ** 2) / 0.28) ** 2
         return float(logsumexp([-0.5 * a, -0.5 * b]) - math.log(0.392 * math.pi))
-
-    def eval_tier0_loglr(self, p):
-        x, y = float(p["x"]), float(p["y"])
-        qs = [-0.5 * (((x + s) / 0.45) ** 2 + (y / 0.45) ** 2) for s in (1.8, -1.8)]
-        return float(logsumexp(qs))
 
 
 def _bbh_cfg(with_st=True):
@@ -85,56 +79,30 @@ def _bbh_cfg(with_st=True):
 
 
 class TestGamesNext(unittest.TestCase):
-    def test_analytic_multimodal_rr_and_rqmc_vrf(self):
+    def test_analytic_multimodal_and_rqmc_vrf(self):
         np.random.seed(11)
         pr = JointDistribution(["x", "y"], Uniform(x=(-5, 5)), Uniform(y=(-5, 5)))
         m = TwoModeBananaModel(["x", "y"], prior=pr)
         kw = dict(n_amis_rounds=4, n_amis_samples=256, n_prod_samples=1024, n_mix=8)
         (smp := gn.GamesNextSampler(m, seed=11, **kw)).run()
-        t, rng = smp._telemetry, np.random.default_rng
-        self.assertTrue(t["n_tier0_evals"] > 0 and t["pareto_k"] < 0.5)
+        self.assertLess(smp._telemetry["pareto_k"], 0.5)
         self.assertLess(abs(smp.log_evidence - m.exact_logz), 0.12)
+        rng = np.random.default_rng
         x0 = rng(11).uniform(-5.0, 5.0, (256, 2))
-        lw0 = np.array([smp._eval_tier1(v)[0] for v in x0])
+        lw0 = np.array([smp._eval_point(v)[0] for v in x0])
         mus, chs, wts = gn._fit_student_em(x0, lw0, 4, 4.0)
-        re, me, rr = [], [], []
+        re, me = [], []
         rk = dict(n_amis_rounds=3, n_amis_samples=128, n_prod_samples=512)
-        kn = dict(russian_roulette=False, **rk)
         for sd in range(4):
             np.random.seed(100 + sd)
-            (sr := gn.GamesNextSampler(m, seed=100 + sd, **kn)).run()
+            (sr := gn.GamesNextSampler(m, seed=100 + sd, **rk)).run()
             self.assertLess(abs(sr.log_evidence - m.exact_logz), 0.25)
             re.append(sr.log_evidence - m.exact_logz)
             xm = gn._sample_t_mix(mus, chs, wts, 4.0, rng(200 + sd).random((512, 4)))
-            lqm = gn._t_logpdf_parts(xm, mus, chs, wts, 4.0)[2]
-            lpi = np.array([sr._eval_tier1(v)[0] + m.logprior for v in xm])
+            lqm = gn._t_logpdf(xm, mus, chs, wts, 4.0)[2]
+            lpi = np.array([sr._eval_point(v)[0] + m.logprior for v in xm])
             me.append(float(logsumexp(lpi - lqm) - math.log(512)) - m.exact_logz)
-            np.random.seed(300 + sd)
-            (srr := gn.GamesNextSampler(m, seed=300 + sd, **rk)).run()
-            rr.append(srr.log_evidence)
         self.assertGreater(float(np.var(me)) / max(float(np.var(re)), 1e-12), 2.0)
-        mu, se = float(np.mean(rr)), float(np.std(rr, ddof=1) * 0.5)
-        self.assertLess(abs(mu - m.exact_logz), max(0.05, 2.5 * se))
-
-    def test_hierarchical_bank_scan_both_backends(self):
-        _, data, psds, _ = _bbh_cfg(with_st=False)
-        f_sp = np.arange(120, 2049, dtype=float) * 0.25
-        specs = np.zeros((3, 2049), complex)
-        tl = [{"mass1": 22, "mass2": 18}, {"mass1": 52, "mass2": 40}]
-        tl.insert(1, {"mass1": 36, "mass2": 29, "spin1z": 0.15, "spin2z": -0.1})
-        wkw = dict(approximant="IMRPhenomXPHM", distance=1, inclination=0, coa_phase=0)
-        for i, tp in enumerate(tl):
-            args = dict(f_ref=30, sample_points=f_sp, **wkw, **tp)
-            specs[i, 120:] = get_fd_waveform_sequence(**args)[0]
-        ag = (data, psds, (tl, specs), 30.0, 480.0, (-0.15, 0.15))
-        r_mf = hierarchical_bank_scan(*ag, k_seeds=3, k_sky=64, use_matchedfilter=True)
-        r_np = hierarchical_bank_scan(*ag, k_seeds=3, k_sky=64, use_matchedfilter=False)
-        self.assertEqual((r_mf["backend"], r_np["backend"]), ("matchedfilter", "numpy"))
-        self.assertEqual((r_mf["best_template_idx"], r_np["best_template_idx"]), (1, 1))
-        self.assertLess(np.max(np.abs(r_mf["z_peaks"] - r_np["z_peaks"])), 1e-2)
-        self.assertAlmostEqual(float(np.sum(r_mf["sky_probs"])), 1.0, places=6)
-        ok_c = r_mf["cos_theta_peak"] > 0 and r_np["cos_theta_peak"] > 0
-        self.assertTrue(len(r_mf["fiducial_anchors"]) >= 2 and ok_c)
 
     def test_eim_roq_and_mode_b_fallback(self):
         cp, data, psds, inj = _bbh_cfg(with_st=False)
@@ -156,8 +124,8 @@ class TestGamesNext(unittest.TestCase):
         orig_b = rb.build_eim_roq
         rb.build_eim_roq = lambda c, **kw: (orig_b(c, **kw), rb._b_roq.__imul__(25))[0]
         skw = dict(n_amis_rounds=1, n_amis_samples=32, n_prod_samples=64, n_scrambles=4)
-        (smp := gn.GamesNextSampler(rb, use_matchedfilter_scan=0, seed=7, **skw)).run()
-        self.assertTrue(smp._telemetry["fallback_to_mode_a"] and not rb._eim_active)
+        (smp := gn.GamesNextSampler(rb, seed=7, **skw)).run()
+        self.assertTrue(smp._telemetry["mode_a_fallback"] and not rb._eim_active)
 
     def test_overlap_dag_dual_mode_and_cut(self):
         rng, pc, pf = (
@@ -226,18 +194,34 @@ class TestGamesNext(unittest.TestCase):
                 p = fp.read_raw_samples(cols.split(), seed=1)
                 self.assertTrue(len(p["mass1"]) and np.all(np.isfinite(p["tc"])))
 
-    def test_zero_logl_mirror_mchirp_delta_parity(self):
+    def test_zero_logl_mirror_and_bounds_parity(self):
         class ZM(BaseModel):
             name, _loglikelihood = "flat_zero_test", lambda _self: 0.0
 
         p2, u = ["mass1", "mass2"], (Uniform(mass1=(5, 40)), Uniform(mass2=(5, 40)))
         pr = JointDistribution(p2, *u, constraints=[dc.Constraint("mass1>=mass2")])
-        st = SamplingTransforms(p2, ["mchirp", "delta"], p2, [MM(mirror=True)])
+        st_f = SamplingTransforms(p2, ["mchirp", "delta"], p2, [MM(mirror=False)])
+        self.assertIsNone(
+            gn.GamesNextSampler(ZM(p2, prior=pr, sampling_transforms=st_f))._box_spec()[
+                1
+            ]
+        )
+        st_m = SamplingTransforms(p2, ["mchirp", "delta"], p2, [MM(mirror=True)])
         sk = dict(n_amis_rounds=2, n_amis_samples=256, n_prod_samples=1024)
-        m = ZM(p2, prior=pr, sampling_transforms=st)
+        m = ZM(p2, prior=pr, sampling_transforms=st_m)
         (smp := gn.GamesNextSampler(m, seed=19, **sk)).run()
         self.assertLess(abs(smp.log_evidence), 0.05)
         self.assertLess(smp._telemetry["pareto_k"], 0.5)
+        ep = gn.Extrinsic4DProposal(bounds=(0.1, 1.0, -0.5, 0.5, -0.8, 0.8, math.pi))
+        ra, dec, ct, ps, lr = ep.sample_logratio(
+            np.linspace(0.05, 0.95, 16)[:, None] * np.ones((16, 5))
+        )
+        self.assertTrue(
+            np.any(
+                ~np.isfinite(lr[(ra < 0.1) | (ra > 1.0) | (dec < -0.5) | (dec > 0.5)])
+            )
+            or np.all((ct >= -0.8) & (ct <= 0.8))
+        )
 
 
 if __name__ == "__main__":

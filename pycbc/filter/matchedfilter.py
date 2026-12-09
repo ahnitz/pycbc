@@ -1840,8 +1840,8 @@ class LiveBatchMatchedFilter:
         self.tgroups, self.mids = [], []
         for i, size in mem_types:
             dur, count = i
-            self.out_mem[i] = self._out_pool[0 : int(size)]
-            self.cout_mem[i] = self._cout_pool[0 : int(size)]
+            self.out_mem[i] = self._out_pool[0:int(size)]
+            self.cout_mem[i] = self._cout_pool[0:int(size)]
             self.ifts[i] = IFFT(
                 self.cout_mem[i],
                 self.out_mem[i],
@@ -2458,120 +2458,6 @@ def optimized_match(
     return m / norm, res.x / delta_t + max_id
 
 
-def hierarchical_bank_scan(
-    data,
-    psds,
-    templates,
-    low_frequency_cutoff,
-    high_frequency_cutoff,
-    tc_bounds,
-    k_seeds=8,
-    k_sky=128,
-    use_matchedfilter=True,
-):
-    """Multi-detector template scan + Fibonacci sky/inclination map + Voronoi seeds."""
-    from scipy.special import logsumexp
-    from pycbc.detector import Detector
-
-    np, ifos = numpy, list(data.keys())
-    fd = {k: getattr(v, "to_frequencyseries", lambda v=v: v)() for k, v in data.items()}
-    d0, lo, hi = fd[ifos[0]], low_frequency_cutoff, high_frequency_cutoff
-    df, n_f = float(d0.delta_f), len(d0)
-    n_t, dt = 2 * (n_f - 1), 1.0 / (2 * (n_f - 1) * df)
-    tp, arr = templates if isinstance(templates, tuple) else (None, templates)
-    arr = np.asarray(arr, complex)
-    h_mat, mf = np.zeros((arr.shape[0], n_f), complex), min(n_f, arr.shape[1])
-    h_mat[:, :mf] = arr[:, :mf]
-    n_ifo, n_tmpl = len(ifos), h_mat.shape[0]
-    tc_lo, tc_hi = float(tc_bounds[0]), float(tc_bounds[1])
-    t0_w = tc_lo - 0.05
-    n_w = max(1, min(n_t, int(np.ceil((tc_hi - tc_lo + 0.1) / dt)) + 1))
-    freqs, ks = np.arange(n_f, dtype=float) * df, np.arange(n_f)
-    d_w, sig2 = np.zeros((n_ifo, n_f), complex), np.empty((n_ifo, n_tmpl), float)
-    h_a2 = np.abs(np.where(np.isfinite(h_mat), h_mat, 0.0)) ** 2
-    ok_a = np.zeros(n_f, bool)
-    for di, ifo in enumerate(ifos):
-        fl = float(lo[ifo] if isinstance(lo, dict) else lo)
-        fh = float(hi[ifo] if isinstance(hi, dict) else hi)
-        pa = np.asarray(psds[ifo], float)[:n_f]
-        ok = (ks >= max(1, int(fl / df))) & (ks <= min(n_f - 1, int(np.ceil(fh / df))))
-        ok &= (pa > 0) & np.isfinite(pa)
-        ok_a |= ok
-        inv_p = np.where(ok, 1.0 / np.maximum(pa, 1e-300), 0.0)
-        sig2[di] = np.maximum(4.0 * df * (h_a2 @ inv_p), 1e-30)
-        ad = np.where(np.isfinite(a0 := np.asarray(fd[ifo], complex)[:n_f]), a0, 0.0)
-        ph = 2j * np.pi * freqs * (t0_w - float(getattr(fd[ifo], "epoch", 0)))
-        d_w[di] = ad * inv_p * np.exp(ph) * (4.0 * df)
-    hu = np.where(ok_a[None] & np.isfinite(h_mat), h_mat, 0.0)
-    dsc = max(float(np.max(np.abs(d_w))), 1e-300)
-    hsc = np.maximum(np.max(np.abs(hu), 1), 1e-300)
-    ds, hs = np.zeros((n_ifo, n_t), np.complex64), np.zeros((n_tmpl, n_t), np.complex64)
-    ds[:, :n_f], hs[:, :n_f] = d_w / dsc, hu / hsc[:, None]
-    if use_matchedfilter and 64 <= n_t <= 1048576 and (n_t & (n_t - 1)) == 0:
-        import matchedfilter as mf_mod
-
-        flt = mf_mod.MatchedFilter(n_t, ndata=n_ifo, ntemplates=n_tmpl)
-        flt.set_data(ds)
-        flt.set_templates(hs)
-        _, z_raw = flt.run(binsize=1, window=(0, n_w), raw=True)
-        backend = "matchedfilter"
-    else:
-        z_raw = np.fft.ifft(ds[:, None] * np.conj(hs[None]), axis=-1)[:, :, :n_w] * n_t
-        backend = "numpy"
-    z_dt = z_raw.astype(complex) * (dsc * hsc[None, :, None] / np.sqrt(sig2)[..., None])
-    t_snr2 = np.sum(np.max(np.abs(z_dt) ** 2, 2), 0)
-    ranked = np.argsort(t_snr2)[::-1]
-    best_t, n_pix = int(ranked[0]), 1536
-    ip = np.arange(n_pix, dtype=float) + 0.5
-    dec_p = np.arcsin(1.0 - 2.0 * ip / n_pix)
-    ra_p = (2.0 * np.pi * ip / ((1.0 + sqrt(5.0)) * 0.5)) % (2.0 * np.pi)
-    tc_m, ntc = 0.5 * (tc_lo + tc_hi), min(33, max(9, int((tc_hi - tc_lo) / 0.004) + 1))
-    tc_g = np.linspace(tc_lo, tc_hi, ntc)
-    fp_p, fc_p, dt_p = (np.empty((n_ifo, n_pix)) for _ in range(3))
-    for di, ifo in enumerate(ifos):
-        det = Detector(ifo).antenna_pattern_and_delay
-        fp_p[di], fc_p[di], dt_p[di] = det(ra_p, dec_p, 0, tc_m)
-    tc_dt = tc_g[None, :, None] + dt_p[:, None] - t0_w
-    il = np.clip(np.rint(tc_dt / dt).astype(int), 0, n_w - 1)
-    z_sky = np.stack([z_dt[di, best_t, il[di]] for di in range(n_ifo)], 0)
-    cth_g = np.array([-0.9, -0.45, 0.0, 0.45, 0.9])[:, None, None]
-    w_s = 0.5 * (1.0 + cth_g**2) * fp_p[None] + 1j * cth_g * fc_p[None]
-    nw = np.maximum(np.sum(np.abs(w_s) ** 2, 1), 1e-12)[:, None]
-    ll_tc = 0.5 * np.abs(np.einsum("cix,itx->ctx", w_s, z_sky)) ** 2 / nw
-    ll_pix = logsumexp(ll_tc, axis=(0, 1))
-    sky_top = np.argsort(ll_pix)[-min(int(k_sky), n_pix) :][::-1]
-    sky_e = np.exp(ll_pix[sky_top] - float(np.max(ll_pix[sky_top])))
-    sky_p = sky_e / float(np.sum(sky_e))
-    ij = np.unravel_index(int(np.argmax(ll_tc[:, :, sky_top[0]])), (5, ntc))
-    mk = min(int(k_seeds), n_tmpl)
-    cand = ranked[: min(n_tmpl, max(mk * 3, 16))]
-    wc = np.exp(0.5 * (t_snr2[cand] - float(np.max(t_snr2[cand]))))
-    wc /= float(np.sum(wc))
-    s_idx = cand[:mk]
-    if tp is not None and len(cand) > mk and "mass1" in tp[cand[0]]:
-        ks_p = ("mass1", "mass2", "spin1z", "spin2z")
-        pts = np.array([[tp[i].get(k, 0.0) for k in ks_p] for i in cand], float)
-        pts = (pts - np.mean(pts, 0)) / np.maximum(np.std(pts, 0), 1e-6)
-        ch = [0]
-        while len(ch) < mk:
-            d2 = np.min(((pts[:, None] - pts[ch][None]) ** 2).sum(2), 1)
-            ch.append(int(np.argmax(d2 * wc)))
-        s_idx = cand[ch]
-    seeds = [tp[i] for i in s_idx] if tp is not None else [int(i) for i in s_idx]
-    anc = [seeds[0]]
-    if tp is not None and len(seeds) > 1 and "mass1" in tp[s_idx[0]]:
-        p12 = np.array([(p["mass1"], p["mass2"]) for p in seeds], float)
-        mcs = (p12[:, 0] * p12[:, 1]) ** 0.6 / p12.sum(1) ** 0.2
-        if (max(mcs) / max(min(mcs), 1e-6) - 1.0) > 0.15:
-            anc = seeds[: min(4, len(seeds))]
-    out = dict(best_template_idx=best_t, ranked_indices=ranked, template_snr2=t_snr2)
-    out.update(z_peaks=np.max(np.abs(z_dt), 2), seeds=seeds, backend=backend)
-    out.update(seed_weights=wc[: len(seeds)], fiducial_anchors=anc, sky_probs=sky_p)
-    out.update(sky_ra=ra_p[sky_top], sky_dec=dec_p[sky_top])
-    out.update(tc_peak=float(tc_g[ij[1]]), cos_theta_peak=float(cth_g[ij[0], 0, 0]))
-    return out
-
-
 __all__ = [
     "LiveBatchMatchedFilter",
     "MatchedFilterControl",
@@ -2585,7 +2471,6 @@ __all__ = [
     "correlate",
     "followup_event_significance",
     "get_cutoff_indices",
-    "hierarchical_bank_scan",
     "make_frequency_series",
     "match",
     "matched_filter",
