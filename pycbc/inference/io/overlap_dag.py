@@ -541,15 +541,35 @@ def make_non_aliased_tier0_scorer(model, dag=None):
         off += len(ks)
     if not bands:
         return None
-    fk, approx = (
-        np.concatenate(fk_p),
-        str(stp.get("approximant", getattr(dag, "approximant", "IMRPhenomXPHM"))),
+    _aligned_map = {
+        "IMRPhenomXPHM": "IMRPhenomXAS",
+        "IMRPhenomXPHM-SpinTaylor": "IMRPhenomXAS",
+        "IMRPhenomXHM": "IMRPhenomXAS",
+        "IMRPhenomPv2": "IMRPhenomD",
+        "IMRPhenomPv3HM": "IMRPhenomD",
+        "IMRPhenomPv2_NRTidal": "IMRPhenomD_NRTidal",
+        "IMRPhenomPv2_NRTidalv2": "IMRPhenomD_NRTidalv2",
+    }
+    _aligned_apps = frozenset(
+        (
+            "TaylorF2",
+            "IMRPhenomXAS",
+            "IMRPhenomD",
+            "IMRPhenomD_NRTidal",
+            "IMRPhenomD_NRTidalv2",
+        )
     )
+    fk = np.concatenate(fk_p)
+    dag_app = str(getattr(dag, "approximant", "") or "")
+    src_app = str(stp.get("approximant", dag_app or "IMRPhenomXPHM"))
+    approx = dag_app if dag_app in _aligned_apps else _aligned_map.get(src_app, src_app)
+    zero_xy = approx in _aligned_apps
+    drop_lam = approx in ("IMRPhenomXAS", "IMRPhenomD")
     f_ref, cw = (
         float(stp.get("f_ref", f_lo)),
         max(1, int(round(2.0 * 0.023 / (t_grid[1] - t_grid[0]))) | 1),
     )
-    inc_def = float(getattr(dag, "bank_inclination", 0.0) or 0.0)
+    inc_def = 0.0 if zero_xy else float(getattr(dag, "bank_inclination", 0.0) or 0.0)
 
     def _score(pd, _f):
         st = resolve_params(pd, s_tr, w_tr, static_p=stp)
@@ -557,7 +577,15 @@ def make_non_aliased_tier0_scorer(model, dag=None):
         H = np.zeros((n, len(fk)), complex)
         for i in range(n):
             pi = {k: float(st[k][i]) for k in wfk}
-            pi.setdefault("inclination", inc_def)
+            if zero_xy:
+                for sk in ("spin1x", "spin1y", "spin2x", "spin2y"):
+                    pi[sk] = 0.0
+                pi["inclination"] = 0.0
+            else:
+                pi.setdefault("inclination", inc_def)
+            if drop_lam:
+                pi.pop("lambda1", None)
+                pi.pop("lambda2", None)
             pi["f_ref"] = float(pi.get("f_ref", f_ref))
             try:
                 H[i] = np.conj(
@@ -599,7 +627,7 @@ def make_non_aliased_tier0_scorer(model, dag=None):
         )
         return (
             0.5 * r2 - 4.0 * np.log(np.maximum(np.sqrt(np.maximum(r2, 0.0)), 1.0)),
-            0.5 * r2,
+            r2,
             None,
         )
 

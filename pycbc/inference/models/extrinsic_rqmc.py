@@ -414,7 +414,7 @@ class JointExtrinsicMarginalizer:
                 dto = (t_pk[d0] + ep[d0]) - (t_pk[d] + ep[d])
                 ant -= 0.5 * ((dtr[d0] - dtr[d] - dto) / sig_t[d]) ** 2
             ibest, regs, mix_cold = int(np.argmax(ant)), [], None
-            cm0 = bool(st and not st.is_aligned_single_stream and r2_tot > 800)
+            cm0 = bool(st and not st.is_aligned_single_stream and r2_tot > 200)
             if muc is None and cm0:
                 mix_cold = self._scan_costh_mix(st, nrs[ibest], t_pk, max(df, 0.08))
             mv_s = mix_cold[1][0] if mix_cold else (0.7 if muc is None else muc)
@@ -705,7 +705,7 @@ class JointExtrinsicMarginalizer:
         dt = np.array([(tpk[d0] + ep[d0]) - (tpk[d] + ep[d]) for d in (d1, d2)])
         if float(np.linalg.norm(mpinv @ (-C_SI * dt))) > 0.99:
             return True
-        return 16.0 <= r2pk[d2] < 35.0
+        return 16.0 <= r2pk[d2] < 60.0
 
     def _fast_coh_score(self, st, th, wt, zb):
         cp, cn, q0, _, _ = self.rb.harmonics_from_z(st, th, wt, zb, True)
@@ -761,7 +761,7 @@ class JointExtrinsicMarginalizer:
         else:
             tau0 = tau_flo + np.clip(u[:, 3], 0.0, 1.0 - 1e-12) * (tau_fhi - tau_flo)
             lq0 = np.full(m_pts, -math.log(tau_fhi - tau_flo))
-        n12, nth, t12m = 320, 24, gm["t12_max"]
+        n12, nth, t12m = 320, 128, gm["t12_max"]
         h12 = 2.0 * t12m / n12
         hth = (2.0 * math.pi if gm["n_ifo"] == 2 else math.pi) / nth
         g12 = np.linspace(-t12m + 0.5 * h12, t12m - 0.5 * h12, n12)
@@ -783,7 +783,7 @@ class JointExtrinsicMarginalizer:
             nh = ct_c * gm["u12"][:, None] + st_c * t_vec
             lq_tb, u2c = np.full(m_pts, -math.log(2.0 * math.pi)), u[:, 2]
         else:
-            sm = gm["S"]
+            sm, k_top = gm["S"], min(32, nth)
             gth = np.linspace(
                 -0.5 * math.pi + 0.5 * hth, 0.5 * math.pi - 0.5 * hth, nth
             )
@@ -795,17 +795,28 @@ class JointExtrinsicMarginalizer:
             mid13 = -(sm[0, 1] * dt12) / sm[1, 1]
             half13 = 0.5 * np.sqrt(disc) / sm[1, 1]
             dt13_g = mid13[:, None] + half13[:, None] * np.sin(gth)[None, :]
+            i2 = self.ifos.index(gm["order"][2])
+            r2_2 = np.interp(
+                tau0[:, None] - dt13_g, t_grid, r2[i2], left=0.0, right=0.0
+            )
+            top_k = np.argpartition(r2_2, -k_top, axis=1)[:, -k_top:]
+            rows_k = np.arange(m_pts)[:, None]
             n_pg = (
-                -(C_SI * np.column_stack([np.repeat(dt12, nth), dt13_g.ravel()]))
+                -(
+                    C_SI
+                    * np.column_stack(
+                        [np.repeat(dt12, k_top), dt13_g[rows_k, top_k].ravel()]
+                    )
+                )
                 @ gm["P"].T
             )
             s_mg = np.sqrt(np.maximum(1.0 - np.sum(n_pg * n_pg, axis=1), 0.0))
             e3 = gm["e3"][:, None]
             nh_2 = np.hstack([n_pg.T + s_mg[None, :] * e3, n_pg.T - s_mg[None, :] * e3])
             wt_2, dte_2 = _trigfree_wt(self.dets, self.ifos, nh_2)
-            tau_all, dte0_2 = np.tile(np.repeat(tau0, nth), 2), dte_2[d0]
+            tau_all, dte0_2 = np.tile(np.repeat(tau0, k_top), 2), dte_2[d0]
             zb_2 = np.empty(
-                (self.n_ifo, 2 * m_pts * nth, 1, self.rb.n_streams), complex
+                (self.n_ifo, 2 * m_pts * k_top, 1, self.rb.n_streams), complex
             )
             for di, ifo in enumerate(self.ifos):
                 tq = np.clip(
@@ -816,9 +827,20 @@ class JointExtrinsicMarginalizer:
                 kf = np.floor(tq).astype(int)
                 fr = (tq - kf)[:, None]
                 zb_2[di, :, 0, :] = (1.0 - fr) * z_win[di, kf] + fr * z_win[di, kf + 1]
-            th_s = np.full(2 * m_pts * nth, math.acos(0.65))
-            ls = self._fast_coh_score(st, th_s, wt_2, zb_2).reshape(2, m_pts, nth)
-            ls = np.transpose(ls, (1, 0, 2)).reshape(m_pts, 2 * nth)
+            n2c = 2 * m_pts * k_top
+            th_s = np.repeat(np.arccos([0.65, -0.65]), n2c)
+            wt_c, zb_c = np.tile(wt_2, (1, 2)), np.tile(zb_2, (1, 2, 1, 1))
+            ls_c = self._fast_coh_score(st, th_s, wt_c, zb_c).reshape(
+                2, 2, m_pts, k_top
+            )
+            ls_top = np.transpose(np.maximum(ls_c[0], ls_c[1]), (1, 0, 2))
+            r2_top = r2_2[rows_k, top_k][:, None, :]
+            c_off = np.max(ls_top - 0.5 * r2_top, axis=2, keepdims=True)
+            ls_full = c_off + 0.5 * r2_2[:, None, :]
+            ls_full[rows_k[:, None], np.arange(2)[None, :, None], top_k[:, None, :]] = (
+                ls_top
+            )
+            ls = ls_full.reshape(m_pts, 2 * nth)
             p_jb = np.exp(
                 0.85 * np.clip(ls - np.max(ls, axis=1, keepdims=True), -30.0, 0.0)
             )

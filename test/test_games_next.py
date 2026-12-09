@@ -1,5 +1,6 @@
 """Unit tests for PR 4: OverlapDAG, EIM-ROQ, and GamesNextSampler."""
 
+import json
 import math  # noqa: E401
 import tempfile
 import time
@@ -97,7 +98,7 @@ class TestGamesNext(unittest.TestCase):
         m = TwoModeBananaModel(["x", "y", "z_u"], prior=pr)
         self.assertEqual(
             (gn.GamesNextSampler(m).k_local, gn.GamesNextSampler(m).max_centres),
-            (160, 1000),
+            (160, 4000),
         )
         kw = dict(n_amis_rounds=4, n_amis_samples=256, n_prod_samples=1024)
         (smp := gn.GamesNextSampler(m, seed=11, **kw)).run()
@@ -237,10 +238,16 @@ class TestGamesNext(unittest.TestCase):
         m = models.read_from_config(cp, data=data, psds=psds)
         sc = make_non_aliased_tier0_scorer(m)
         self.assertIsNotNone(sc)
-        _, r2_sc, _ = sc(
+        ll_sc, r2_sc, _ = sc(
             {"mass1": np.array([inj["mass1"]]), "mass2": np.array([inj["mass2"]])}, 30.0
         )
-        self.assertGreater(float(r2_sc[0]), 20.0)
+        self.assertGreater(float(r2_sc[0]), 40.0)
+        self.assertAlmostEqual(
+            float(ll_sc[0]),
+            0.5 * float(r2_sc[0])
+            - 4.0 * math.log(max(math.sqrt(float(r2_sc[0])), 1.0)),
+            places=10,
+        )
         lv, dk = [(30, 0.7, 12), (30, 0.85, 24)], {"n_stream": 120, "seed": 5}
         dk["sampling_transforms"] = m.sampling_transforms
         dk.update(static_params=m.static_params, store_leaf_points=True)
@@ -255,6 +262,10 @@ class TestGamesNext(unittest.TestCase):
                 cp.set("sampler", k, v)
             s = sampler.load_from_config(cp, m, output_file=f"{td}/gn.hdf")
             s.run()
+            self.assertIn("deferred_params", s._telemetry)
+            self.assertIsInstance(json.loads(s._telemetry["deferred_params"]), list)
+            sd_tr, _ = s._sampling_prior_stats({})
+            self.assertTrue(np.all(sd_tr > 0.0))
             v3 = m.sampling_transforms.apply(dict(inj), inverse=False)
             u4 = np.full((4, 4), 0.5)
             ll3_p = s._eval_point(
@@ -372,6 +383,17 @@ class TestGamesNext(unittest.TestCase):
             smp_sp.run()
             self.assertTrue(np.isfinite(smp_sp.log_evidence))
             self.assertGreater(smp_sp._telemetry["ess"], 5.0)
+            self.assertIn("deferred_params", smp_sp._telemetry)
+            self.assertIsInstance(
+                json.loads(smp_sp._telemetry["deferred_params"]), list
+            )
+            iu_sp = {
+                k: tuple(map(float, b))
+                for tr in getattr(m_sp.sampling_transforms, "sampling_transforms", ())
+                for k, b in getattr(tr, "independent_uniform_bounds", {}).items()
+            }
+            sd_sp, _ = smp_sp._sampling_prior_stats(iu_sp)
+            self.assertTrue(np.all(sd_sp > 0.0))
 
     def test_zero_logl_mirror_and_bounds_parity(self):
         class ZM(BaseModel):

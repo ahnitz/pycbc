@@ -190,7 +190,7 @@ class GamesNextSampler(BaseSampler):
         '"max_rank":48,"exact_verify_mode":"mode_b","exact_verify_audit_samples":80,'
         '"seed":0,"dag_file":"","dag_cull":true,"loglr_region":20.0,'
         '"dag_neighbor_hops":1,"extrinsic_mode":"7d","k_ext":8,"target_ess":0.25,'
-        '"extrinsic_rqmc_samples":64,"k_local":160,"max_centres":1000,'
+        '"extrinsic_rqmc_samples":64,"k_local":160,"max_centres":4000,'
         '"bw_scale":1.45,"gen_defer":0.2,"target_ess_count":0}'
     )
 
@@ -297,7 +297,7 @@ class GamesNextSampler(BaseSampler):
         except FailedWaveformError:
             return -np.inf, lp, lj, None
 
-    def _box_spec(self):
+    def _box_spec(self, pr_sp=None):
         sp, m = self.sampling_params, self.model
         lo, hi = np.full(len(sp), -np.inf), np.full(len(sp), np.inf)
         phis, m_col = [], None
@@ -317,6 +317,31 @@ class GamesNextSampler(BaseSampler):
                         lo[j := sp.index(p)], hi[j] = float(b[0]), float(b[1])
                         if cyc:
                             phis.append(j)
+                if (rm := getattr(t, "rmax", None)) is not None and (
+                    pz := getattr(t, "_z", None)
+                ) in sp:
+                    lo[jz := sp.index(pz)], hi[jz] = -float(rm), float(rm)
+        if pr_sp is not None:
+            for j, p in enumerate(sp):
+                if j in phis or (np.isfinite(lo[j]) and np.isfinite(hi[j])):
+                    continue
+                if p not in pr_sp:
+                    continue
+                v = np.asarray(pr_sp[p], float)
+                v = v[np.isfinite(v)]
+                if not len(v):
+                    continue
+                if j == m_col:
+                    mx = float(np.max(np.abs(v)))
+                    pad = 0.02 * max(2.0 * mx, 1e-9)
+                    lo[j], hi[j] = -mx - pad, mx + pad
+                else:
+                    vmin, vmax = float(np.min(v)), float(np.max(v))
+                    pad = 0.02 * max(vmax - vmin, 1e-9)
+                    if not np.isfinite(lo[j]):
+                        lo[j] = vmin - pad
+                    if not np.isfinite(hi[j]):
+                        hi[j] = vmax + pad
         return (lo, hi, tuple(sorted(set(phis)))), m_col
 
     def _build_eim(self, hx, hlw, sfn):
@@ -635,36 +660,62 @@ class GamesNextSampler(BaseSampler):
                 d,
                 defer_logpdf=_logpdf_defer,
             )
+        self._last_defer = [sp[i] for i in defer]
         return _wrap_prop(pi, mod_i, phis, sh, lo, m_col, rng)
+
+    def _sampling_prior_stats(self, indep_u):
+        m, sp, rng = self.model, self.sampling_params, self._rng
+        if not hasattr(m, "prior_rvs"):
+            return None, None
+        pr_d = m.prior_rvs(size=8192)
+        pr_map = {k: np.asarray(pr_d[k], float) for k in pr_d.dtype.names}
+        if m.sampling_transforms is not None and not (set(sp) <= set(pr_map)):
+            try:
+                pr_map.update(m.sampling_transforms.apply(dict(pr_map), inverse=False))
+            except (KeyError, ValueError, FloatingPointError, TypeError):
+                pass
+        pr_sp = {}
+        for p in sp:
+            if p in indep_u:
+                lo_p, hi_p = indep_u[p]
+                pr_sp[p] = rng.uniform(lo_p, hi_p, len(pr_d))
+            elif p in pr_map:
+                v = np.asarray(pr_map[p], float)
+                pr_sp[p] = v[np.isfinite(v)]
+        prior_sd = np.array(
+            [
+                (indep_u[p][1] - indep_u[p][0]) / math.sqrt(12.0)
+                if p in indep_u
+                else (
+                    float(np.std(pr_sp[p])) if p in pr_sp and len(pr_sp[p]) > 1 else 0.0
+                )
+                for p in sp
+            ]
+        )
+        return prior_sd, pr_sp
 
     def _run_amis(self):
         sp, m, n_a = self.sampling_params, self.model, int(self.n_amis_samples)
         rng, d = self._rng, len(sp)
+        log = logging.getLogger(__name__)
         m3d = getattr(m, "marginalize_extrinsic_rqmc", False)
         use_3d = bool(
             getattr(m, "mode_decomposition", False)
             and m3d
             and self.extrinsic_mode == "3d"
         )
-        (box, m_col), em = self._box_spec(), getattr(m, "extrinsic_marg", None)
         indep_u = {
             k: tuple(map(float, b))
             for tr in getattr(m.sampling_transforms, "sampling_transforms", ())
             for k, b in getattr(tr, "independent_uniform_bounds", {}).items()
         }
-        prior_sd = None
-        if hasattr(m, "prior_rvs"):
-            pr_d = m.prior_rvs(size=4096)
-            prior_sd = np.array(
-                [float(np.std(pr_d[p])) if p in pr_d.dtype.names else 0.0 for p in sp]
-            )
-            for p, (lo_p, hi_p) in indep_u.items():
-                if p in sp:
-                    prior_sd[sp.index(p)] = (hi_p - lo_p) / math.sqrt(12.0)
-        dag_cut_s, dag_io_ms, lq_spec = 0.0, 0.0, None
+        prior_sd, pr_sp = self._sampling_prior_stats(indep_u)
+        self._last_defer = []
+        (box, m_col), em = self._box_spec(pr_sp), getattr(m, "extrinsic_marg", None)
+        dag_cut_s, dag_io_ms, dag_n_leaves, lq_spec = 0.0, 0.0, 0, None
         if self.dag_file:
             iv, cut, dag_io_ms, lq_spec = self._seed_from_dag()
-            dag_cut_s = float(cut.t_cut_s)
+            dag_cut_s, dag_n_leaves = float(cut.t_cut_s), int(len(cut.halo_idx))
         else:
             p_fa = m.prior_rvs(size=n_a)
             iv = np.column_stack([np.asarray(p_fa[p], float) for p in sp])
@@ -718,6 +769,13 @@ class GamesNextSampler(BaseSampler):
             prop = self._fit_prop(
                 strata, box, m_col, prior_sd, tau=tau, indep_u=indep_u
             )
+            log.info(
+                "AMIS seed n=%d ess=%.1f tau=%.3f defer=%s",
+                len(st0["x"]),
+                st0["ess"],
+                tau,
+                self._last_defer,
+            )
         else:
             tau = 1.0
         did_anneal, tau_rounds, tau1_done, last_eff = tau < 1.0, 0, 0, 0.0
@@ -742,6 +800,14 @@ class GamesNextSampler(BaseSampler):
                 prop = self._fit_prop(
                     strata, box, m_col, prior_sd, tau=tau, indep_u=indep_u
                 )
+                log.info(
+                    "AMIS r=%d eff=%.3f ess=%.1f tau=%.3f defer=%s",
+                    r_idx,
+                    last_eff,
+                    st_r["ess"],
+                    tau,
+                    self._last_defer,
+                )
             r_idx += 1
         if strata and tau < 1.0:
             prop = self._fit_prop(
@@ -749,6 +815,13 @@ class GamesNextSampler(BaseSampler):
             )
         if em is not None:
             em.freeze_sky_cache = False
+        self._amis_info = {
+            "dag_n_leaves": dag_n_leaves,
+            "amis_rounds": int(r_idx),
+            "amis_tau_final": float(tau),
+            "amis_eff_last": float(last_eff),
+            "deferred_params": json.dumps(list(self._last_defer)),
+        }
         use_st = warm if sum(s["ess"] for s in warm) >= thr_w else strata
         hx = np.vstack([s["x"] for s in use_st]) if use_st else iv0
         hlw = (
@@ -817,33 +890,42 @@ class GamesNextSampler(BaseSampler):
                 cdf = np.cumsum(pw) / float(np.sum(pw))
                 u_s = (np.arange(n_au) + self._rng.random()) / n_au
                 au, dls = ok_w[np.clip(np.searchsorted(cdf, u_s), 0, len(ok_w) - 1)], []
-                for i in au:
-                    sd = self._rng.integers(1 << 30)
-                    u_e = (
-                        _sob(
-                            4 if use_3d else 5, self.k_ext if use_3d else em.n_rqmc, sd
+                prev_frz = bool(getattr(em, "freeze_sky_cache", False)) if em else False
+                if em is not None:
+                    em.freeze_sky_cache = True
+                try:
+                    for i in au:
+                        sd = self._rng.integers(1 << 30)
+                        u_e = (
+                            _sob(
+                                4 if use_3d else 5,
+                                self.k_ext if use_3d else em.n_rqmc,
+                                sd,
+                            )
+                            if (use_3d or em)
+                            else None
                         )
-                        if (use_3d or em)
-                        else None
-                    )
-                    ll_ex = self._eval_point(
-                        vecs[i], use_3d=use_3d, u_ext=u_e, use_eim=False
-                    )[0]
-                    ll_im = (
-                        self._eval_point(
-                            vecs[i], use_3d=use_3d, u_ext=u_e, use_eim=True
+                        ll_ex = self._eval_point(
+                            vecs[i], use_3d=use_3d, u_ext=u_e, use_eim=False
                         )[0]
-                        if (use_3d or em)
-                        else lls[i]
-                    )
-                    if np.isfinite(ll_ex + ll_im):
-                        dls.append(ll_ex - ll_im)
+                        ll_im = (
+                            self._eval_point(
+                                vecs[i], use_3d=use_3d, u_ext=u_e, use_eim=True
+                            )[0]
+                            if (use_3d or em)
+                            else lls[i]
+                        )
+                        if np.isfinite(ll_ex + ll_im):
+                            dls.append(ll_ex - ll_im)
+                finally:
+                    if em is not None:
+                        em.freeze_sky_cache = prev_frz
                 if dls:
                     dl_a = np.asarray(dls, float)
                     max_dl, wa = float(np.max(np.abs(dl_a))), np.exp(dl_a - max(dls))
-                    bad = (_pareto_k(wa) > 0.7 and float(np.ptp(dl_a)) > 0.5) or _ess(
+                    bad = (_pareto_k(wa) > 0.7 and float(np.ptp(dl_a)) > 1.0) or _ess(
                         wa
-                    ) < 0.25 * len(wa)
+                    ) < 0.50 * len(wa)
                     if bad or float(np.quantile(np.abs(dl_a), 0.98)) > 1.0:
                         fb = do_a = True
                     else:
@@ -892,6 +974,7 @@ class GamesNextSampler(BaseSampler):
             "vess_ext_med": float(np.median(vesss)) if vesss else 0.0,
             "mode_a_fallback": bool(fb),
             "mode_b_max_dl": max_dl,
+            **getattr(self, "_amis_info", {}),
         }
 
     def write_results(self, filename, write_rs=False):

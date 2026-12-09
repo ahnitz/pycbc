@@ -358,6 +358,70 @@ class TestWaveformModeSequence(unittest.TestCase):
         self.assertAlmostEqual(phr_r, p_ref["coa_phase"], places=11)
         self.assertAlmostEqual(pol_r, pol_true, places=11)
 
+        # PhenomPv2 / PhenomPv2_NRTidalv2 J-frame roundtrip & waveform parity
+        p_pv2 = {
+            "mass1": 1.65,
+            "mass2": 1.15,
+            "spin1x": 0.04,
+            "spin1y": -0.03,
+            "spin1z": 0.02,
+            "spin2x": -0.02,
+            "spin2y": 0.04,
+            "spin2z": -0.01,
+            "lambda1": 350.0,
+            "lambda2": 650.0,
+            "distance": 120.0,
+            "f_ref": 20.0,
+        }
+        f_pv2 = np.geomspace(22.0, 480.0, 100)
+        for app_p, ex_k in (
+            ("IMRPhenomPv2", ("lambda1", "lambda2")),
+            ("IMRPhenomPv2_NRTidalv2", ()),
+        ):
+            base_p = {k: v for k, v in p_pv2.items() if k not in ex_k}
+            p0 = dict(base_p, inclination=0.0, coa_phase=0.0)
+            jm0 = get_fd_waveform_mode_sequence(
+                approximant=app_p, sample_points=f_pv2, **p0
+            )
+            _, _, _, _, a0_p0, _, _ = source_to_j_frame(p0, approximant=app_p)
+            for inc_v, phr_v, pol_v in (
+                (0.65, 1.2, 0.8),
+                (1.47, 4.1, 2.3),
+                (2.4, 0.3, 1.9),
+            ):
+                p_cur = dict(base_p, inclination=inc_v, coa_phase=phr_v)
+                _, _, _, th_p, a0_p, _, z_p = source_to_j_frame(
+                    p_cur, approximant=app_p
+                )
+                psi_p = (pol_v - z_p) % math.pi
+                ir, pr_a, plr = j_to_source_frame(
+                    p0,
+                    th_p,
+                    -(a0_p - a0_p0),
+                    psi_p,
+                    alpha0_ref=a0_p0,
+                    approximant=app_p,
+                )
+                self.assertAlmostEqual(ir, inc_v, places=10)
+                self.assertAlmostEqual(pr_a, phr_v, places=10)
+                self.assertAlmostEqual(plr, pol_v, places=10)
+            for th_j, ph0_rel, psi_j in ((0.65, 1.2, 0.8), (2.4, 0.3, 1.9)):
+                hp_z, hc_z = reconstruct_pols(jm0, incl=th_j, phi0=ph0_rel)
+                obs_j = np.exp(-2j * (psi_j + jm0.zeta_pol)) * (hp_z - 1j * hc_z)
+                inc_s, phr_s, pol_s = j_to_source_frame(
+                    p0, th_j, ph0_rel, psi_j, alpha0_ref=jm0.alpha0, approximant=app_p
+                )
+                hp_s, hc_s = get_fd_waveform_sequence(
+                    approximant=app_p,
+                    sample_points=f_pv2,
+                    **base_p,
+                    inclination=inc_s,
+                    coa_phase=phr_s,
+                )
+                obs_s = np.exp(-2j * pol_s) * (hp_s.data - 1j * hc_s.data)
+                err = np.linalg.norm(obs_j - obs_s) / np.linalg.norm(obs_s)
+                self.assertLess(err, 1e-10)
+
 
 if __name__ == "__main__":
     unittest.main()

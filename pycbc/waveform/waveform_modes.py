@@ -692,11 +692,9 @@ def _s2j_x(p, app="IMRPhenomXPHM", ex=None):
     return tuple(float(x) for x in fn(m1, m2, fr, phr, inc, *s1, *s2, ex or lp))
 
 
-def _j2s_x(p, th, ph0, pj, a0r, app, ex, per):
-    pe, _, lp = _xp_prep({**p, "approximant": app}, ex is None)
-    lp, (m1, m2, _, _, _, fr, s1, s2) = ex or lp, _si(pe)
-    fn = lalsimulation.SimIMRPhenomXPCalculateModelParametersFromSourceFrame
-    _, _, _, b0, a00, pal0, _ = fn(m1, m2, fr, 0.0, 0.0, *s1, *s2, lp)
+def _j2s_lal(fn, arg, p, th, ph0, pj, a0r, per):
+    m1, m2, _, _, _, fr, s1, s2 = _si(p)
+    _, _, _, b0, a00, pal0, _ = fn(m1, m2, fr, 0.0, 0.0, *s1, *s2, arg)
     az = math.pi - ((float(a00) if a0r is None else float(a0r)) - float(ph0))
     sb, cb = math.sin(b0), math.cos(b0)
     sp, cp = math.sin(-float(pal0)), math.cos(-float(pal0))
@@ -705,8 +703,14 @@ def _j2s_x(p, th, ph0, pj, a0r, app, ex, per):
     ny = sth * (caz * cb * sp + saz * cp) + cth * sb * sp
     inc = math.acos(min(1.0, max(-1.0, -sth * caz * sb + cth * cb)))
     phr = math.atan2(nx, ny) % (2 * math.pi)
-    zp = fn(m1, m2, fr, phr, inc, *s1, *s2, lp)[6]
+    zp = fn(m1, m2, fr, phr, inc, *s1, *s2, arg)[6]
     return inc, phr, (float(pj) + float(zp)) % per
+
+
+def _j2s_x(p, th, ph0, pj, a0r, app, ex, per):
+    pe, _, lp = _xp_prep({**p, "approximant": app}, ex is None)
+    fn = lalsimulation.SimIMRPhenomXPCalculateModelParametersFromSourceFrame
+    return _j2s_lal(fn, ex or lp, pe, th, ph0, pj, a0r, per)
 
 
 def _s2j_p(p, app="IMRPhenomPv2", ex=None):
@@ -715,6 +719,14 @@ def _s2j_p(p, app="IMRPhenomPv2", ex=None):
     pve = ls.IMRPhenomPv2NRTidal_V if "NRTidal" in app else ls.IMRPhenomPv2_V
     fn = ls.SimIMRPhenomPCalculateModelParametersFromSourceFrame
     return tuple(float(x) for x in fn(m1, m2, fr, phr, inc, *s1, *s2, pve))
+
+
+def _j2s_p(p, th, ph0, pj, a0r, app, ex, per):
+    del ex
+    ls = lalsimulation
+    pve = ls.IMRPhenomPv2NRTidal_V if "NRTidal" in app else ls.IMRPhenomPv2_V
+    fn = ls.SimIMRPhenomPCalculateModelParametersFromSourceFrame
+    return _j2s_lal(fn, pve, p, th, ph0, pj, a0r, per)
 
 
 _frame_converters = {}
@@ -881,13 +893,8 @@ if lalsimulation is not None:
         _carrier_mode_fd[_a] = lambda **p: _xphm_extract(p, False, True)
     _mode_waveform_fd_sequence["IMRPhenomXHM"] = lambda **p: _xhm_extract(p, False)
     _smooth_mode_waveform_fd["IMRPhenomXHM"] = lambda **p: _xhm_extract(p, True)
-    _pv2_j2s = lambda p, th, ph0, pj, _a0r, app, ex, per: (  # noqa: E731
-        float(th),
-        float(ph0) % (2 * math.pi),
-        (float(pj) + _s2j_p(p, app, ex)[6]) % per,
-    )
     for _a in ("IMRPhenomPv2", "IMRPhenomPv2_NRTidal", "IMRPhenomPv2_NRTidalv2"):
-        _frame_converters[_a] = (_s2j_p, _pv2_j2s)
+        _frame_converters[_a] = (_s2j_p, _j2s_p)
         _mode_waveform_fd_sequence[_a] = _pv2_fd_mode_sequence
 
 
