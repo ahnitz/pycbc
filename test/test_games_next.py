@@ -14,7 +14,12 @@ from pycbc.distributions import JointDistribution, Uniform
 from pycbc.distributions import constraints as dc
 from pycbc.inference import models, sampler
 from pycbc.inference.io.dynesty import DynestyFile
-from pycbc.inference.io.overlap_dag import OverlapDAG, build_overlap_dag, cut_dag
+from pycbc.inference.io.overlap_dag import (
+    OverlapDAG,
+    _match_rows,
+    build_overlap_dag,
+    cut_dag,
+)
 from pycbc.inference.models.base import BaseModel, SamplingTransforms
 from pycbc.inference.sampler import games_next as gn
 from pycbc.noise.gaussian import frequency_noise_from_psd
@@ -163,6 +168,10 @@ class TestGamesNext(unittest.TestCase):
 
             cut = cut_dag(d1, _ev, loglr_region=5.0, dag_cull=True, neighbor_hops=1)
             self.assertTrue({0, 1} <= set(cut.halo_idx) and cut.n_eval_cut <= 24)
+            vr = np.array([[0.0j, 1.0], [1.0 + 0j, 0.0]])
+            t0 = np.zeros(2)
+            got = _match_rows(vr[1:2], t0[:1], vr, t0, np.ones((2, 1)), 1.0, 2.0)
+            self.assertEqual(got, [[1]])
 
     def test_config_sampling_transforms_and_hdf5_roundtrip(self):
         cp, data, psds, _ = _bbh_cfg(with_st=True)

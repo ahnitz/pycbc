@@ -233,7 +233,7 @@ def _match_rows(Vq, t0q, Vr, t0r, E, dw, thr, skip_self=False):
             rows.append([])
         elif len(ov):
             hi = np.nonzero(ov >= thr)[0]
-            rows.append((lo + (hi if len(hi) else [int(np.argmax(ov))])).tolist())
+            rows.append((lo + hi).tolist() if len(hi) else [lo + int(np.argmax(ov))])
         else:
             rows.append([int(np.clip(lo, 0, len(t0r) - 1))])
     return rows
