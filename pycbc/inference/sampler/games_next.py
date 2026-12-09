@@ -352,16 +352,25 @@ class GamesNextSampler(BaseSampler):
         prd = odag.resolve_params(pr_d, trs, trw, None, stp)
         dep = set(dag.param_names)
         ts_all = list(getattr(trs, "sampling_transforms", ())) + list(trw or ())
-        for _ in range(len(ts_all) + 1):
+        pairs = [
+            (
+                {str(x) for a in ("_inputs", "inputs") for x in getattr(t, a, ())},
+                {str(x) for a in ("_outputs", "outputs") for x in getattr(t, a, ())},
+            )
+            for t in ts_all
+        ]
+        for _ in range(len(pairs) + 1):
             n0 = len(dep)
-            for t in ts_all:
-                io = {
-                    str(x)
-                    for a in ("_inputs", "inputs", "_outputs", "outputs")
-                    for x in getattr(t, a, ())
-                }
-                if io & dep:
-                    dep |= io
+            for ins, outs in pairs:
+                if outs and outs <= dep:
+                    dep |= ins
+            if len(dep) == n0:
+                break
+        for _ in range(len(pairs) + 1):
+            n0 = len(dep)
+            for ins, outs in pairs:
+                if ins & dep:
+                    dep |= outs
             if len(dep) == n0:
                 break
         exr = {
@@ -438,7 +447,7 @@ class GamesNextSampler(BaseSampler):
                 dag_pcs = [
                     pd
                     for pd in getattr(m.prior_distribution, "distributions", ())
-                    if set(pd.params) <= dep
+                    if set(pd.params) <= (dep & set(sd))
                 ]
                 lp_dag = (
                     _pieces_logpdf(

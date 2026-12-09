@@ -323,6 +323,56 @@ class TestGamesNext(unittest.TestCase):
             self.assertGreater(float(np.max(cut_mc.leaf_ll)), 15.0)
             self.assertGreater(len(np.unique(res_mc[:, 0])), 1)
 
+            for s1 in ("spin1x", "spin1y", "spin1z", "spin1_z", "spin1_t"):
+                if cp2.has_option("static_params", s1):
+                    cp2.remove_option("static_params", s1)
+            cp2.set("variable_params", "spin1_a", "")
+            cp2.set("variable_params", "spin1_polar", "")
+            cp2.set("variable_params", "spin1_azimuthal", "")
+            cp2.read_string(
+                "[prior-spin1_a]\nname = uniform\n"
+                "min-spin1_a = 0.0\nmax-spin1_a = 0.99\n"
+                "[prior-spin1_polar]\nname = sin_angle\n"
+                "[prior-spin1_azimuthal]\nname = uniform_angle\n"
+                "[waveform_transforms-spin1x+spin1y+spin1z]\n"
+                "name = spherical_spin_1_to_cartesian_spin_1\n"
+                "[sampling_params]\nspin1_a = spin1_z\nspin1_polar = spin1_t\n"
+                "[sampling_transforms-spin1_z+spin1_t]\n"
+                "name = spherical_spin_to_aligned_log_mag\n"
+            )
+            m_sp = models.read_from_config(cp2, data=d2, psds=p2)
+            dag_sp = build_overlap_dag(
+                m_sp.prior_distribution,
+                ["mchirp", "q", "spin1_a", "spin1_polar"],
+                "IMRPhenomXPHM",
+                30,
+                480,
+                p2["H1"],
+                [(30, 0.7, 12), (30, 0.85, 24)],
+                n_stream=120,
+                seed=11,
+                static_params=m_sp.static_params,
+                waveform_transforms=m_sp.waveform_transforms,
+            )
+            smp_sp = gn.GamesNextSampler(
+                m_sp,
+                dag_file=dag_sp.save(f"{td}/sp.hdf"),
+                n_amis_samples=64,
+                n_amis_rounds=2,
+                n_prod_samples=64,
+                seed=13,
+            )
+            res_sp, cut_sp, _, lq_sp = smp_sp._seed_from_dag()
+            self.assertGreater(float(np.max(cut_sp.leaf_ll)), 15.0)
+            self.assertEqual(lq_sp[0], "rel")
+            self.assertGreater(int(np.count_nonzero(np.isfinite(lq_sp[1]))), 16)
+            self.assertIn("spin1_z", smp_sp.sampling_params)
+            self.assertIn("spin1_t", smp_sp.sampling_params)
+            self.assertIn("spin1_azimuthal", smp_sp.sampling_params)
+            smp_sp.run()
+            self.assertTrue(np.isfinite(smp_sp.log_evidence))
+            self.assertGreater(smp_sp._telemetry["ess"], 5.0)
+
     def test_zero_logl_mirror_and_bounds_parity(self):
         class ZM(BaseModel):
             name, _loglikelihood = "flat_zero_test", lambda _self: 0.0
