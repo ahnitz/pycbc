@@ -1,0 +1,85 @@
+#!/usr/bin/env python
+# Copyright (C) 2026  Alex Nitz
+"""Build an overlap_dag_v1 HDF5 template bank from an inference INI config."""
+
+import argparse
+from configparser import NoSectionError
+
+from pycbc import distributions, transforms
+from pycbc.inference.io.overlap_dag import build_overlap_dag
+from pycbc.inference.models.base import SamplingTransforms
+from pycbc.workflow import WorkflowConfigParser
+
+
+def _parse_levels(spec):
+    out = []
+    for item in spec.split(","):
+        flo, mth, nc = item.strip().split(":")
+        out.append((float(flo), float(mth), int(nc)))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config-files", nargs="+", required=True)
+    p.add_argument("--param-names", default=None)
+    p.add_argument("--levels", default="25:0.78:400,20:0.90:1200")
+    p.add_argument("--approximant", default=None)
+    p.add_argument("--f-lower", type=float, default=None)
+    p.add_argument("--f-high", type=float, default=1024.0)
+    p.add_argument("--bank-inclination", type=float, default=0.0)
+    p.add_argument("--n-stream", type=int, default=100000)
+    p.add_argument("--store-leaf-points", action="store_true")
+    p.add_argument("--max-points-per-leaf", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--output-file", required=True)
+    opts = p.parse_args()
+
+    cp = WorkflowConfigParser(config_files=opts.config_files)
+    vparams, static_p = distributions.read_params_from_config(cp)
+    dists = distributions.read_distributions_from_config(cp, "prior")
+    csts = distributions.read_constraints_from_config(
+        cp, "constraint", static_args=static_p
+    )
+    prior = distributions.JointDistribution(vparams, *dists, constraints=csts)
+    wf_tr = (
+        transforms.read_transforms_from_config(cp, "waveform_transforms")
+        if any(cp.get_subsections("waveform_transforms"))
+        else []
+    )
+    try:
+        st_tr = SamplingTransforms.from_config(cp, vparams)
+    except NoSectionError:
+        st_tr = None
+    approx = opts.approximant or static_p.get("approximant", "IMRPhenomD")
+    f_lo = opts.f_lower or float(static_p.get("f_lower", 20.0))
+    pnames = (
+        [x.strip() for x in opts.param_names.replace(",", " ").split() if x.strip()]
+        if opts.param_names
+        else list(vparams)
+    )
+    with open(opts.config_files[0]) as fp:
+        ini_txt = fp.read()
+    dag = build_overlap_dag(
+        prior,
+        pnames,
+        approx,
+        f_lo,
+        opts.f_high,
+        None,
+        _parse_levels(opts.levels),
+        waveform_transforms=wf_tr,
+        sampling_transforms=st_tr,
+        static_params=static_p,
+        n_stream=opts.n_stream,
+        store_leaf_points=opts.store_leaf_points,
+        max_points_per_leaf=opts.max_points_per_leaf,
+        bank_inclination=opts.bank_inclination,
+        seed=opts.seed,
+        map_prior_ini=ini_txt,
+    )
+    dag.save(opts.output_file)
+
+
+if __name__ == "__main__":
+    main()
