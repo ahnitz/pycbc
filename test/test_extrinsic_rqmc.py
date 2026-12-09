@@ -1,7 +1,11 @@
 # Copyright (C) 2026  Alex Nitz
 """Unit tests for Joint 3D Coherent RQMC Extrinsic Marginalization."""
 
-import math, tempfile, time, unittest  # noqa: E401
+import math  # noqa: E401
+import tempfile
+import time
+import unittest
+
 import numpy as np
 from test_relbin_modes import _make_network_data
 
@@ -252,6 +256,7 @@ class TestExtrinsicRQMC(unittest.TestCase):
     def test_eval_3d_marg_accuracy_consistency_and_reconstruct(self):
         from scipy.special import logsumexp
         from scipy.stats import qmc
+
         from pycbc.inference.models.extrinsic_rqmc import _gl_rule
         from pycbc.inference.models.relbin_cpu import marg_tc_phi_dist_det_c
 
@@ -456,7 +461,9 @@ class TestExtrinsicRQMC(unittest.TestCase):
         kw = dict(state=st, n_rqmc=128)
         rs = [rb.eval_extrinsic_marg(ev, fixed_cos_theta_jn=float(c), **kw) for c in cs]
         l6 = np.array([r[0] for r in rs]) + np.log(0.5 * ws)
-        self.assertGreater(min(r[1]["vess"] for c, r in zip(cs, rs) if c > 0.5), 2.0)
+        self.assertGreater(
+            min(r[1]["vess"] for c, r in zip(cs, rs, strict=True) if c > 0.5), 2.0
+        )
         self.assertLess(abs(float(logsumexp(l6)) - z7), 0.05)
         em._sky_cache = None
         t6 = time.perf_counter()
@@ -470,6 +477,36 @@ class TestExtrinsicRQMC(unittest.TestCase):
         self.assertLess(dt6, time.perf_counter() - t7)
         rec = em.reconstruct_extrinsic(ev, cc, rng=np.random.default_rng(7))
         self.assertAlmostEqual(math.cos(rec["theta_jn"]), 0.5, places=6)
+
+    def test_hybrid_b1_analytic_sky_jacobian_and_parity(self):
+        from pycbc.inference.models.extrinsic_rqmc import _b1_geom, _trigfree_wt
+
+        inj = dict(mass1=36.0, mass2=29.0, spin1z=0.1, spin2z=-0.05)
+        inj.update(inclination=0.5, coa_phase=0.8, f_ref=20.0)
+        rb, ev = _rq("IMRPhenomXPHM", inj, dict(inj), 20.0, 512.0, 8.0, 9.0, n_rqmc=64)
+        em, st = rb.extrinsic_marg, rb.prepare_intrinsic(ev)
+        gm2 = _b1_geom(em.loc, ("H1", "L1"))
+        tpk, sigt, r2p = rb.dominant_snr_peaks(st, em.tc_min, em.tc_max)
+        nh = em._draw_3d_extrinsics(em._next_sobol(128), tpk, sigt, r2p, state=st)[2]
+        wt0, dt0 = em._wt(nh)
+        wt1, dt1 = _trigfree_wt(em.dets, em.ifos, nh)
+        self.assertLess(float(np.max(np.abs(wt0 - wt1))), 2e-4)
+        for ifo in em.ifos:
+            self.assertLess(float(np.max(np.abs(dt0[ifo] - dt1[ifo]))), 1e-9)
+        self.assertAlmostEqual(
+            4.0 * gm2["t12_max"] * gm2["c_j"] * math.pi**2 / (4.0 * math.pi),
+            gm2["t12_max"] ** 2 * math.pi,
+            places=10,
+        )
+        u = em._next_sobol(512)
+        em.sky_mode = "b0"
+        l0 = float(em.marginalize(ev, fixed_u=u, state=st)[0])
+        em.sky_mode = "b1"
+        l1, c1 = em.marginalize(ev, fixed_u=u, state=st, return_cache=True)
+        self.assertLess(abs(float(l1) - l0), 0.15)
+        rec = em.reconstruct_extrinsic(ev, c1, rng=np.random.default_rng(11))
+        self.assertTrue(np.isfinite(rec["loglr"]))
+        em.sky_mode = "hybrid"
 
 
 if __name__ == "__main__":

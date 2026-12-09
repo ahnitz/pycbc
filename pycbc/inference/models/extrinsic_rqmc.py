@@ -33,6 +33,7 @@ from pycbc.waveform.waveform_modes import j_to_source_frame
 
 _BR8, _GL_CACHE = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], np.uint8), {}
 _TH_15 = np.arccos(_CTH_15 := np.linspace(-0.99, 0.99, 15))
+_POS_15, _NEG_15 = _CTH_15 >= 0.0, _CTH_15 < 0.0
 _F = "intrinsic_state ra dec cos_theta_jn tc_vals psi_j log_pi3 log_q3 log_w5 "
 ExtrinsicEvaluationCache = namedtuple(
     "ExtrinsicEvaluationCache", f"{_F}cp cn q0 qpn qnp logl_sky logl_marg vess"
@@ -130,6 +131,68 @@ def _mix_sample_logp(u, ws, ms, ss, wu, lo=-1.0, hi=1.0):
     return x, np.log(np.maximum(np.where((x >= lo) & (x <= hi), pdf, 0.0), 1e-300))
 
 
+def _trigfree_wt(dets, ifos, nh):
+    """Trig-free F_+/F_x weights and geocentric delays from Earth-fixed nh (3, M)."""
+    x, y, sd = nh[0], nh[1], nh[2]
+    cd2 = np.maximum(x * x + y * y, 1e-300)
+    c2g, s2g, sd2 = (x * x - y * y) / cd2, -2.0 * x * y / cd2, sd * sd
+    wt, dte = np.empty((len(ifos), len(x)), complex), {}
+    for di, ifo in enumerate(ifos):
+        r = dets[ifo].response
+        m, df = 0.5 * (r[0, 0] + r[1, 1]), 0.5 * (r[0, 0] - r[1, 1])
+        dc, rs = df * c2g, r[0, 1] * s2g
+        fp = (m - dc + rs) - (
+            (m + dc - rs) * sd2 + r[2, 2] * cd2 - 2.0 * sd * (r[1, 2] * y + r[0, 2] * x)
+        )
+        fx = 2.0 * (sd * (df * s2g + r[0, 1] * c2g) - (r[1, 2] * x - r[0, 2] * y))
+        wt[di] = 0.5 * (fp + 1j * fx)
+        dte[ifo] = -np.asarray(dets[ifo].location, float).dot(nh) / C_SI
+    return wt, dte
+
+
+def _pmf_sample(w, u, lo, h):
+    """Sample piecewise-constant density on [lo, lo + h] bins along last axis."""
+    uc = np.clip(u, 0.0, 1.0 - 1e-12)
+    if w.ndim == 1:
+        bi, fr = _sample_cdf(np.cumsum(w), w, uc)
+        l0 = lo[bi] if np.ndim(lo) == 1 else lo + bi * h
+        return l0 + fr * h, np.log(np.maximum(w[bi] / h, 1e-300))
+    cdf, rows = np.cumsum(w, axis=1), np.arange(len(u))
+    bi = np.clip(
+        [np.searchsorted(cdf[m], uc[m]) for m in range(len(u))], 0, w.shape[1] - 1
+    )
+    clo = np.where(bi > 0, cdf[rows, np.maximum(bi - 1, 0)], 0.0)
+    wi = w[rows, bi]
+    l0 = (
+        lo[bi]
+        if np.ndim(lo) == 1
+        else (lo + bi * h if np.ndim(lo) == 0 else lo[rows, bi])
+    )
+    fr = np.clip((uc - clo) / np.maximum(wi, 1e-300), 0.0, 1.0)
+    return l0 + fr * h, np.log(np.maximum(wi / h, 1e-300))
+
+
+def _b1_geom(loc, order):
+    """Precompute 2-IFO cone or 3-IFO analytic delay->sky geometry."""
+    d0, d1 = order[0], order[1]
+    d12 = loc[d0] - loc[d1]
+    t12_m = float(np.linalg.norm(d12) / C_SI)
+    if len(order) >= 3:
+        d13 = loc[d0] - loc[order[2]]
+        e3 = np.cross(d12, d13)
+        if (area := float(np.linalg.norm(e3))) > 1e-6:
+            p = np.linalg.pinv(np.vstack([d12, d13]))
+            s = (C_SI * C_SI) * (p.T @ p)
+            cj = area * math.sqrt(float(s[1, 1])) / (C_SI * C_SI)
+            return dict(
+                n_ifo=3, order=order[:3], P=p, e3=e3 / area, S=s, t12_max=t12_m, c_j=cj
+            )
+    u12 = d12 / max(t12_m * C_SI, 1e-12)
+    return dict(
+        n_ifo=2, order=(d0, d1), u12=u12, vg=_tangent(u12), t12_max=t12_m, c_j=t12_m
+    )
+
+
 class JointExtrinsicMarginalizer:
     """3D Coherent Sky-Inclination RQMC + exact (tc, psi_J, phi_0, d_L)."""
 
@@ -165,6 +228,10 @@ class JointExtrinsicMarginalizer:
         self.pol_period, self.n_rqmc = p1 - p0, int(kw.get("n_rqmc", 64))
         self.defensive_frac = float(kw.get("defensive_frac", 0.06))
         self.tail_snr_threshold = float(kw.get("tail_snr_threshold", 10.0))
+        self.sky_mode = str(kw.get("sky_mode", "hybrid"))
+        if self.sky_mode not in ("hybrid", "b0", "b1"):
+            raise ValueError(f"Invalid sky_mode: {self.sky_mode!r}")
+        self.freeze_sky_cache = bool(kw.get("freeze_sky_cache", False))
         self._rng = np.random.default_rng(kw.get("seed"))
         mp = bool(kw.get("marginalize_phase", False))
         if mp and (not rb.is_aligned_single_stream or rb.n_active_modes > 1):
@@ -617,6 +684,265 @@ class JointExtrinsicMarginalizer:
         tc_s = np.clip(num / np.maximum(den, 1e-30), self.tc_min, self.tc_max)
         return tc_s, 1.0 / np.sqrt(np.maximum(si, 1.0))
 
+    def _use_b1_sky(self, r2pk, tpk):
+        if self.sky_mode == "b0" or self.n_ifo < 2 or sum(r2pk.values()) < 4.0:
+            return False
+        if self.sky_mode == "b1":
+            return True
+        if self.n_ifo < 3:
+            return False
+        order = sorted(self.ifos, key=lambda d: -r2pk[d])
+        d0, d1, d2 = k = tuple(order[:3])
+        if k not in self._geom_cache:
+            b1, b2 = self.loc[d0] - self.loc[d1], self.loc[d0] - self.loc[d2]
+            e3 = np.cross(b1, b2)
+            en = float(np.linalg.norm(e3))
+            if en <= 1e-6:
+                return False
+            self._geom_cache[k] = (np.linalg.pinv(np.vstack((b1, b2))), e3 / en)
+        mpinv, _ = self._geom_cache[k]
+        ep = self.rb.data_epochs
+        dt = np.array([(tpk[d0] + ep[d0]) - (tpk[d] + ep[d]) for d in (d1, d2)])
+        if float(np.linalg.norm(mpinv @ (-C_SI * dt))) > 0.99:
+            return True
+        return 16.0 <= r2pk[d2] < 35.0
+
+    def _fast_coh_score(self, st, th, wt, zb):
+        cp, cn, q0, _, _ = self.rb.harmonics_from_z(st, th, wt, zb, True)
+        z2 = np.sum(np.abs(cp[:, 0]) ** 2 + np.abs(cn[:, 0]) ** 2, axis=1)
+        return 0.5 * (z2 / np.maximum(np.real(q0[:, q0.shape[1] // 2]), 1e-30))
+
+    def _marginalize_b1_sky(self, st, tpk, r2pk, u, fixed_cjn=None, return_cache=False):
+        ep, dt_g, m_pts = self.rb.data_epochs, self.rb.dt_g, len(u)
+        order = tuple(sorted(self.ifos, key=lambda d: -r2pk[d]))
+        gk = ("b1", *order[: min(3, len(order))])
+        gm = self._geom_cache.setdefault(gk, _b1_geom(self.loc, order))
+        d0, i0 = gm["order"][0], self.ifos.index(gm["order"][0])
+        i1 = self.ifos.index(gm["order"][1])
+        tp0_i = tpk[d0] + ep[d0]
+        t_grid = np.arange(
+            max(self.tc_min - 0.030, tp0_i - 0.036),
+            min(self.tc_max + 0.030, tp0_i + 0.036) + 0.5 * dt_g,
+            dt_g,
+        )
+        z_win = self.rb.eval_z_at_times(st, {d: t_grid - ep[d] for d in self.ifos})
+        ms, pk = self.rb._ensure_m_stack(st), self.rb._pk_idx
+        r2, eye_pk = np.empty((self.n_ifo, len(t_grid))), np.eye(len(pk))
+        for di in range(self.n_ifo):
+            zm, mp = z_win[di][:, pk], ms[di][np.ix_(pk, pk)]
+            reg = max(1e-4 * float(np.max(np.real(np.diag(mp)))), 1e-30) * eye_pk
+            sol = np.linalg.solve(mp + reg, zm.T).T
+            r2[di] = np.maximum(np.real(np.sum(zm.conj() * sol, axis=1)), 0.0)
+        wd, wd_t = max(self.defensive_frac, 0.06), 0.04
+        tau_flo, tau_fhi = self.tc_min - 0.026, self.tc_max + 0.026
+        sl0 = (t_grid >= max(tau_flo + dt_g, tp0_i - 0.014)) & (
+            t_grid <= min(tau_fhi - dt_g, tp0_i + 0.014)
+        )
+        if int(np.sum(sl0)) >= 2:
+            tg0, r2_0 = t_grid[sl0], r2[i0, sl0]
+            tg0_f = np.linspace(tg0[0], tg0[-1], 2 * len(tg0) - 1)
+            h0 = float(tg0_f[1] - tg0_f[0])
+            d0p = np.clip(np.interp(tg0_f, tg0, r2_0) - float(np.max(r2_0)), -25.0, 0.0)
+            p0 = np.exp(0.45 * d0p)
+            w0 = p0 / np.sum(p0)
+            u0s = np.clip((u[:, 3] - wd_t) / (1.0 - wd_t), 0.0, 1.0 - 1e-12)
+            tau_l, _ = _pmf_sample(w0, u0s, tg0_f[0] - 0.5 * h0, h0)
+            u0b = np.clip(u[:, 3] / wd_t, 0.0, 1.0 - 1e-12)
+            tau_b = tau_flo + u0b * (tau_fhi - tau_flo)
+            tau0 = np.where(u[:, 3] >= wd_t, tau_l, tau_b)
+            idx0 = np.clip(
+                np.floor((tau0 - (tg0_f[0] - 0.5 * h0)) / h0).astype(int),
+                0,
+                len(tg0_f) - 1,
+            )
+            in0 = (tau0 >= tg0_f[0] - 0.5 * h0) & (tau0 <= tg0_f[-1] + 0.5 * h0)
+            q0v = np.where(in0, (1.0 - wd_t) * w0[idx0] / h0, 0.0)
+            lq0 = np.log(np.maximum(q0v + wd_t / (tau_fhi - tau_flo), 1e-300))
+        else:
+            tau0 = tau_flo + np.clip(u[:, 3], 0.0, 1.0 - 1e-12) * (tau_fhi - tau_flo)
+            lq0 = np.full(m_pts, -math.log(tau_fhi - tau_flo))
+        n12, nth, t12m = 320, 24, gm["t12_max"]
+        h12 = 2.0 * t12m / n12
+        hth = (2.0 * math.pi if gm["n_ifo"] == 2 else math.pi) / nth
+        g12 = np.linspace(-t12m + 0.5 * h12, t12m - 0.5 * h12, n12)
+        r2_1m = np.interp(
+            tau0[:, None] - g12[None, :], t_grid, r2[i1], left=0.0, right=0.0
+        )
+        p12 = np.exp(
+            0.45 * np.clip(r2_1m - np.max(r2_1m, axis=1, keepdims=True), -25.0, 0.0)
+        )
+        w12 = (1.0 - wd) * (p12 / np.sum(p12, axis=1, keepdims=True)) + wd / n12
+        dt12, lq12 = _pmf_sample(w12, u[:, 0], g12 - 0.5 * h12, h12)
+        if gm["n_ifo"] == 2:
+            ct_c = np.clip(-dt12 / t12m, -1.0, 1.0)
+            st_c = np.sqrt(np.maximum(1.0 - ct_c * ct_c, 0.0))
+            phi = 2.0 * math.pi * u[:, 1]
+            t_vec = (
+                np.cos(phi) * gm["vg"][0][:, None] + np.sin(phi) * gm["vg"][1][:, None]
+            )
+            nh = ct_c * gm["u12"][:, None] + st_c * t_vec
+            lq_tb, u2c = np.full(m_pts, -math.log(2.0 * math.pi)), u[:, 2]
+        else:
+            sm = gm["S"]
+            gth = np.linspace(
+                -0.5 * math.pi + 0.5 * hth, 0.5 * math.pi - 0.5 * hth, nth
+            )
+            disc = np.maximum(
+                4.0 * (sm[0, 1] * dt12) ** 2
+                - 4.0 * sm[1, 1] * (sm[0, 0] * dt12 * dt12 - 1.0),
+                0.0,
+            )
+            mid13 = -(sm[0, 1] * dt12) / sm[1, 1]
+            half13 = 0.5 * np.sqrt(disc) / sm[1, 1]
+            dt13_g = mid13[:, None] + half13[:, None] * np.sin(gth)[None, :]
+            n_pg = (
+                -(C_SI * np.column_stack([np.repeat(dt12, nth), dt13_g.ravel()]))
+                @ gm["P"].T
+            )
+            s_mg = np.sqrt(np.maximum(1.0 - np.sum(n_pg * n_pg, axis=1), 0.0))
+            e3 = gm["e3"][:, None]
+            nh_2 = np.hstack([n_pg.T + s_mg[None, :] * e3, n_pg.T - s_mg[None, :] * e3])
+            wt_2, dte_2 = _trigfree_wt(self.dets, self.ifos, nh_2)
+            tau_all, dte0_2 = np.tile(np.repeat(tau0, nth), 2), dte_2[d0]
+            zb_2 = np.empty(
+                (self.n_ifo, 2 * m_pts * nth, 1, self.rb.n_streams), complex
+            )
+            for di, ifo in enumerate(self.ifos):
+                tq = np.clip(
+                    (tau_all + (dte_2[ifo] - dte0_2) - t_grid[0]) / dt_g,
+                    0.0,
+                    len(t_grid) - 1.0001,
+                )
+                kf = np.floor(tq).astype(int)
+                fr = (tq - kf)[:, None]
+                zb_2[di, :, 0, :] = (1.0 - fr) * z_win[di, kf] + fr * z_win[di, kf + 1]
+            th_s = np.full(2 * m_pts * nth, math.acos(0.65))
+            ls = self._fast_coh_score(st, th_s, wt_2, zb_2).reshape(2, m_pts, nth)
+            ls = np.transpose(ls, (1, 0, 2)).reshape(m_pts, 2 * nth)
+            p_jb = np.exp(
+                0.85 * np.clip(ls - np.max(ls, axis=1, keepdims=True), -30.0, 0.0)
+            )
+            w_jb = (1.0 - wd) * (p_jb / np.sum(p_jb, axis=1, keepdims=True)) + wd / (
+                2 * nth
+            )
+            cdf, uc1 = np.cumsum(w_jb, axis=1), np.clip(u[:, 1], 0.0, 1.0 - 1e-12)
+            jb = np.clip(
+                [np.searchsorted(cdf[mi], uc1[mi]) for mi in range(m_pts)],
+                0,
+                2 * nth - 1,
+            )
+            clo = np.where(jb > 0, cdf[np.arange(m_pts), np.maximum(jb - 1, 0)], 0.0)
+            wi = w_jb[np.arange(m_pts), jb]
+            fr_th = np.clip((uc1 - clo) / np.maximum(wi, 1e-300), 0.0, 1.0)
+            br, kth = jb // nth, jb % nth
+            th_v = gth[kth] + (fr_th - 0.5) * hth
+            lq_tb, u2c = np.log(np.maximum(wi / hth, 1e-300)), u[:, 2]
+            n_p = (
+                -(C_SI * np.column_stack([dt12, mid13 + half13 * np.sin(th_v)]))
+                @ gm["P"].T
+            )
+            s_mag = np.sqrt(np.maximum(1.0 - np.sum(n_p * n_p, axis=1), 0.0))
+            nh = np.where(
+                (br == 0)[None, :],
+                n_p.T + s_mag[None, :] * e3,
+                n_p.T - s_mag[None, :] * e3,
+            )
+        wt, dte = _trigfree_wt(self.dets, self.ifos, nh)
+        dte0, cmin, cmax = dte[d0], self.cos_incl_min, self.cos_incl_max
+        if fixed_cjn is not None:
+            cth, lqc = np.full(m_pts, float(fixed_cjn)), np.zeros(m_pts)
+        else:
+            zb_s = np.empty((self.n_ifo, m_pts, 1, self.rb.n_streams), complex)
+            for di, ifo in enumerate(self.ifos):
+                tq = np.clip(
+                    (tau0 + (dte[ifo] - dte0) - t_grid[0]) / dt_g,
+                    0.0,
+                    len(t_grid) - 1.0001,
+                )
+                kf = np.floor(tq).astype(int)
+                fr = (tq - kf)[:, None]
+                zb_s[di, :, 0, :] = (1.0 - fr) * z_win[di, kf] + fr * z_win[di, kf + 1]
+            scr = self._fast_coh_score(
+                st,
+                np.tile(_TH_15, m_pts),
+                np.repeat(wt, 15, axis=1),
+                np.repeat(zb_s, 15, axis=1),
+            ).reshape(m_pts, 15)
+            w15 = np.exp(scr - np.max(scr, axis=1, keepdims=True))
+            w15 /= np.maximum(np.sum(w15, axis=1, keepdims=True), 1e-300)
+            wp = np.maximum(np.sum(w15[:, _POS_15], axis=1), 1e-6)
+            wn = np.maximum(np.sum(w15[:, _NEG_15], axis=1), 1e-6)
+            mpc = (w15[:, _POS_15] @ _CTH_15[_POS_15]) / wp
+            mnc = (w15[:, _NEG_15] @ _CTH_15[_NEG_15]) / wn
+            vp = (
+                np.sum(
+                    w15[:, _POS_15] * (_CTH_15[_POS_15][None, :] - mpc[:, None]) ** 2,
+                    axis=1,
+                )
+                / wp
+            )
+            vn = (
+                np.sum(
+                    w15[:, _NEG_15] * (_CTH_15[_NEG_15][None, :] - mnc[:, None]) ** 2,
+                    axis=1,
+                )
+                / wn
+            )
+            spc, snc = (
+                np.clip(1.4 * np.sqrt(np.maximum(vp, 0.0)), 0.08, 0.55),
+                np.clip(1.4 * np.sqrt(np.maximum(vn, 0.0)), 0.08, 0.55),
+            )
+            ws = wp + wn
+            cth, lqc = _mix_sample_logp(
+                u2c,
+                ((1.0 - wd) * wp / ws, (1.0 - wd) * wn / ws),
+                (mpc, mnc),
+                (spc, snc),
+                wd,
+                cmin,
+                cmax,
+            )
+        tc_j, dec = tau0 - dte0, np.arcsin(np.clip(nh[2], -1.0, 1.0))
+        ra = (np.arctan2(nh[1], nh[0]) + self.gmst) % (2.0 * math.pi)
+        ok_b = (
+            (tc_j >= self.tc_min)
+            & (tc_j <= self.tc_max)
+            & (ra >= self.ra_min)
+            & (ra <= self.ra_max)
+            & (dec >= self.dec_min)
+            & (dec <= self.dec_max)
+        )
+        cvol = 1.0 if fixed_cjn is not None else (cmax - cmin)
+        vol3 = (
+            (self.ra_max - self.ra_min) * (self.sin_dec_max - self.sin_dec_min) * cvol
+        )
+        lq3 = lq12 + lq_tb + math.log(gm["c_j"]) + lqc
+        lpi3 = np.where(ok_b, -math.log(vol3), -np.inf)
+        lw_b = np.where(
+            ok_b, lpi3 - math.log(self.tc_span * math.pi) - (lq0 + lq3), -np.inf
+        )
+        td_j = {ifo: tc_j + dte[ifo] - ep[ifo] for ifo in self.ifos}
+        z_all = self.rb.eval_z_at_times(st, td_j)[:, :, None, :]
+        cp_p, cn_p, q0m, qpnm, qnpm = self.rb.harmonics_from_z(
+            st, np.arccos(np.clip(cth, -1.0, 1.0)), wt, z_all, True
+        )
+        lsky, psi_j, lq_psi = self._marg_c(
+            cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, u[:, 4], lw_b
+        )
+        lw5 = np.where(np.isfinite(lw_b), lw_b - lq_psi, -np.inf)
+        lt = lsky + lw5
+        if not np.any(ok := np.isfinite(lt)):
+            lmarg, vess = -np.inf, 0.0
+        else:
+            lmarg = float(logsumexp(lt[ok]) - math.log(m_pts))
+            ww = np.exp(lt[ok] - float(np.max(lt[ok])))
+            vess = (float(np.sum(ww)) ** 2) / max(float(np.sum(ww * ww)), 1e-300)
+        if not return_cache:
+            return lmarg, {"vess": vess, "ess_frac": vess / m_pts}
+        vs = (st, ra, dec, cth, tc_j, psi_j, lpi3, lq3, lw5)
+        vs += (cp_p[:, 0], cn_p[:, 0], q0m, qpnm, qnpm, lsky, lmarg, vess)
+        return lmarg, ExtrinsicEvaluationCache(*vs)
+
     def marginalize(
         self,
         params,
@@ -647,6 +973,10 @@ class JointExtrinsicMarginalizer:
                 tpk, sigt, r2pk = self.rb.dominant_snr_peaks(st, t0, tp_e)
         else:
             tpk, sigt, r2pk = self.rb.dominant_snr_peaks(st, t0, tp_e)
+        if self._use_b1_sky(r2pk, tpk):
+            return self._marginalize_b1_sky(
+                st, tpk, r2pk, u, fixed_cos_theta_jn, return_cache
+            )
         ra, dec, nh, cth, lpi3, lq3 = self._draw_3d_extrinsics(
             u, tpk, sigt, r2pk, z_int, st, fixed_cos_theta_jn
         )
@@ -689,12 +1019,15 @@ class JointExtrinsicMarginalizer:
             vess = (float(np.sum(wn)) ** 2) / max(float(np.sum(wn * wn)), 1e-300)
             self._warm_count += 1
             warm = (self._cond_active or self._warm_count >= 16) and vess >= 1.5
-            if vess < 1.01 or (not self._cond_active and self._warm_count % 128 == 0):
-                self._sky_cache = None
-            elif warm and (r2_s := float(sum(r2pk.values()))) >= 16.0:
-                t_e, cp = float(np.mean(tc_s)), self._cond_tc_peak
-                self._cond_tc_peak = t_e if cp is None else 0.7 * cp + 0.3 * t_e
-                self._cond_r2_ref = max(0.8 * self._cond_r2_ref, r2_s)
+            if not self.freeze_sky_cache:
+                if vess < 1.01 or (
+                    not self._cond_active and self._warm_count % 128 == 0
+                ):
+                    self._sky_cache = None
+                elif warm and (r2_s := float(sum(r2pk.values()))) >= 16.0:
+                    t_e, cp = float(np.mean(tc_s)), self._cond_tc_peak
+                    self._cond_tc_peak = t_e if cp is None else 0.7 * cp + 0.3 * t_e
+                    self._cond_r2_ref = max(0.8 * self._cond_r2_ref, r2_s)
         if not return_cache:
             return lmarg, {"vess": vess, "ess_frac": vess / m_pts}
         vs = (st, ra, dec, cth, tc_j, psi_j, lpi3, lq3, lw5)

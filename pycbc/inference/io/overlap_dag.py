@@ -10,9 +10,11 @@ from contextlib import nullcontext
 
 import h5py
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 
+from pycbc.conversions import tau0_from_mass1_mass2
 from pycbc.psd.analytical import aLIGOZeroDetHighPower
-from pycbc.waveform import get_fd_waveform_sequence
+from pycbc.waveform import FailedWaveformError, get_fd_waveform_sequence
 from pycbc.waveform import parameters as wp
 
 _EX = {"distance", "coa_phase", "inclination", "approximant", "f_lower", "f_final"}
@@ -157,7 +159,11 @@ class OverlapDAG:
                     ch = (
                         (min(4096, len(a)), a.shape[1])
                         if k == "leaf_points" and len(a)
-                        else None
+                        else (
+                            (min(4096, len(a)),)
+                            if k == "leaf_point_logp" and len(a)
+                            else None
+                        )
                     )
                     f.create_dataset(k, data=a, chunks=ch)
         self.path = path
@@ -386,8 +392,228 @@ def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
     return OverlapDAG(**dict(zip(dk, dv, strict=True)))
 
 
+def make_non_aliased_tier0_scorer(model, dag=None):
+    """5-band strided IFFT non-aliased (2, 2) Tier-0 scorer for DAG cuts."""
+    if not (
+        hasattr(model, "data")
+        and hasattr(model, "psds")
+        and getattr(model, "ifos", None)
+    ):
+        return None
+    s_tr, w_tr = (
+        getattr(model, "sampling_transforms", None),
+        getattr(model, "waveform_transforms", None),
+    )
+    stp = getattr(model, "static_params", None) or {}
+    pr = model.prior_rvs(size=128)
+    prd = resolve_params({k: pr[k] for k in pr.dtype.names}, s_tr, w_tr, None, stp)
+    if not ("mass1" in prd and "mass2" in prd):
+        return None
+    ifos = list(model.ifos)
+    df0, n_f = float(model.data[ifos[0]].delta_f), len(model.data[ifos[0]])
+    kmin_d, kmax_d = getattr(model, "kmin", {}), getattr(model, "kmax", {})
+    f_lo = max(
+        float(getattr(dag, "f_lower", 20.0) or 20.0),
+        *(float(kmin_d.get(i, 0)) * float(model.data[i].delta_f) for i in ifos),
+    )
+    f_hi = min(
+        float(getattr(dag, "f_high", 640.0) or 640.0),
+        (n_f - 1) * df0,
+        640.0,
+        *(float(kmax_d.get(i, n_f - 1)) * float(model.data[i].delta_f) for i in ifos),
+    )
+    if f_hi <= f_lo + 4.0 * df0:
+        return None
+    m1, m2 = (
+        np.maximum(prd["mass1"], prd["mass2"]),
+        np.minimum(prd["mass1"], prd["mass2"]),
+    )
+    mc_min = max(
+        0.3, float(np.min((m1 * m2) ** 0.6 / np.maximum(m1 + m2, 1e-6) ** 0.2))
+    )
+    q_max = max(1.0, float(np.quantile(m1 / np.maximum(m2, 1e-6), 0.99)))
+    m2_m = mc_min * ((1.0 + q_max) ** 0.2) / (q_max**0.6)
+    tcd = getattr(model, "marginalized_extrinsic_priors", {}).get("tc")
+    tb = (
+        getattr(tcd, "bounds", {}).get("tc", (-0.15, 0.15))
+        if tcd is not None
+        else (-0.15, 0.15)
+    )
+    tc_lo, tc_hi = float(tb[0]) - 0.03, float(tb[1]) + 0.03
+    tc_mid, tc_hw = 0.5 * (tc_lo + tc_hi), max(0.05, 0.5 * (tc_hi - tc_lo))
+    T_obs, n_tf, freqs_f = 1.0 / df0, max(2, 2 * (n_f - 1)), np.arange(n_f) * df0
+    dt_f, t_grid = (
+        T_obs / n_tf,
+        np.arange(-tc_hw, tc_hw + 1e-9, min(1.0 / 2048.0, tc_hw / 16.0)),
+    )
+    d_sh, psd_arr = [], []
+    for ifo in ifos:
+        ds, ps = model.data[ifo], model.psds[ifo]
+        fa = np.arange(len(ds)) * float(ds.delta_f)
+        dv = (
+            ds.numpy()
+            if (len(ds) == n_f and abs(float(ds.delta_f) - df0) < 1e-12)
+            else np.interp(freqs_f, fa, ds.numpy())
+        )
+        d_sh.append(
+            dv
+            * np.exp(
+                (2j * math.pi) * freqs_f * (tc_mid - float(getattr(ds, "epoch", 0.0)))
+            )
+        )
+        pa = np.arange(len(ps)) * float(ps.delta_f)
+        psd_arr.append(
+            ps.numpy()
+            if (len(ps) == n_f and abs(float(ps.delta_f) - df0) < 1e-12)
+            else np.interp(freqs_f, pa, ps.numpy())
+        )
+    bands, fk_p, off = [], [], 0
+    for b0, b1 in (
+        (20.0, 38.0),
+        (38.0, 70.0),
+        (70.0, 130.0),
+        (130.0, 260.0),
+        (260.0, 640.0),
+    ):
+        a0, a1 = max(b0, f_lo), min(b1, f_hi)
+        if a1 <= a0 + 2.0 * df0:
+            continue
+        ks_a = np.arange(
+            int(math.ceil((a0 + df0) / df0)), min(n_f, int(math.floor(a1 / df0)) + 1)
+        )
+        if len(ks_a) < 2:
+            continue
+        t_ch = max(
+            0.0,
+            tau0_from_mass1_mass2(q_max * m2_m, m2_m, a0)
+            - tau0_from_mass1_mass2(q_max * m2_m, m2_m, a1),
+        )
+        stride = max(1, int(T_obs / min(T_obs, max(1.5, t_ch + 2.0 * tc_hw + 0.8))))
+        ks = ks_a[::stride] if len(ks_a[::stride]) >= 2 else ks_a
+        stride = 1 if len(ks) == len(ks_a) else stride
+        fb, dfb = freqs_f[ks], df0 * stride
+        nf = 1 << max(
+            7, int(math.ceil(math.log2(max(2.2 * (fb[-1] - fb[0]) / dfb, len(ks) * 2))))
+        )
+        dt_b, dw, wb = (
+            (1.0 / dfb) / nf,
+            np.empty((len(ifos), len(ks)), complex),
+            np.empty((len(ifos), len(ks))),
+        )
+        n_po = min(n_tf // 2, int(math.ceil((tc_hw + 0.08) / dt_f)))
+        n_pr = max(0, min(n_tf - n_po, int(round(min(T_obs, 1.0 / dfb) / dt_f)) - n_po))
+        wt = np.zeros(n_tf)
+        wt[:n_po] = 1.0
+        if n_pr > 0:
+            wt[n_tf - n_pr :] = 1.0
+        bmask = (np.arange(n_f) >= ks_a[0]) & (np.arange(n_f) <= ks_a[-1])
+        for ii in range(len(ifos)):
+            wb[ii] = np.where(
+                (p := psd_arr[ii][ks]) > 0, 4.0 * dfb / np.maximum(p, 1e-60), 0.0
+            )
+            dw[ii] = (
+                np.fft.rfft(
+                    np.fft.irfft(np.where(bmask, d_sh[ii], 0.0), n=n_tf) * wt, n=n_tf
+                )[ks]
+                if stride > 1
+                else d_sh[ii][ks]
+            ) * wb[ii]
+        mh, km = min(nf // 2 - 1, int(math.ceil(tc_hw / dt_b)) + 3), len(ks) // 2
+        iw, tw = (
+            np.r_[np.arange(nf - mh, nf), np.arange(0, mh + 1)],
+            np.r_[np.arange(-mh, 0), np.arange(0, mh + 1)] * dt_b,
+        )
+        pt = np.clip(np.searchsorted(tw, t_grid) - 1, 0, len(tw) - 2)
+        fk_p.append(fb)
+        bands.append(
+            (
+                slice(off, off + len(ks)),
+                dw,
+                wb,
+                nf,
+                iw,
+                np.exp((-2j * math.pi) * (fb[km] - fb[0]) * tw),
+                np.exp((2j * math.pi) * fb[km] * t_grid),
+                pt,
+                (t_grid - tw[pt]) / (tw[pt + 1] - tw[pt]),
+            )
+        )
+        off += len(ks)
+    if not bands:
+        return None
+    fk, approx = (
+        np.concatenate(fk_p),
+        str(stp.get("approximant", getattr(dag, "approximant", "IMRPhenomXPHM"))),
+    )
+    f_ref, cw = (
+        float(stp.get("f_ref", f_lo)),
+        max(1, int(round(2.0 * 0.023 / (t_grid[1] - t_grid[0]))) | 1),
+    )
+    inc_def = float(getattr(dag, "bank_inclination", 0.0) or 0.0)
+
+    def _score(pd, _f):
+        st = resolve_params(pd, s_tr, w_tr, static_p=stp)
+        n, wfk = len(next(iter(st.values()))), [k for k in _WFK if k in st]
+        H = np.zeros((n, len(fk)), complex)
+        for i in range(n):
+            pi = {k: float(st[k][i]) for k in wfk}
+            pi.setdefault("inclination", inc_def)
+            pi["f_ref"] = float(pi.get("f_ref", f_ref))
+            try:
+                H[i] = np.conj(
+                    get_fd_waveform_sequence(
+                        approximant=approx,
+                        coa_phase=0.0,
+                        distance=100.0,
+                        sample_points=fk,
+                        **pi,
+                    )[0].numpy()
+                )
+            except (FailedWaveformError, RuntimeError, ValueError):
+                pass
+        zt, s2 = (
+            np.zeros((n, len(ifos), len(t_grid)), complex),
+            np.zeros((n, len(ifos))),
+        )
+        for sl, dw, wb, nf, iw, de, pm, pt, ft in bands:
+            hb = H[:, sl]
+            s2 += (np.abs(hb) ** 2) @ wb.T
+            bb = (np.fft.ifft(hb[:, None, :] * dw[None], n=nf, axis=-1) * nf)[
+                :, :, iw
+            ] * de[None, None]
+            zt += (
+                bb[:, :, pt] * (1.0 - ft)[None, None]
+                + bb[:, :, pt + 1] * ft[None, None]
+            ) * pm[None, None]
+        r2 = np.max(
+            np.sum(
+                maximum_filter1d(
+                    (np.abs(zt) ** 2) / np.maximum(s2[:, :, None], 1e-30),
+                    size=cw,
+                    axis=2,
+                    mode="nearest",
+                ),
+                axis=1,
+            ),
+            axis=1,
+        )
+        return (
+            0.5 * r2 - 4.0 * np.log(np.maximum(np.sqrt(np.maximum(r2, 0.0)), 1.0)),
+            0.5 * r2,
+            None,
+        )
+
+    return _score
+
+
 def cut_dag(
-    dag, eval_fn, loglr_region=20.0, dag_cull=True, neighbor_hops=1, extra_ref=None
+    dag,
+    eval_fn,
+    loglr_region=20.0,
+    dag_cull=True,
+    neighbor_hops=1,
+    extra_ref=None,
+    hm_allowance=None,
 ):
     """Hierarchical triangle-inequality descent + multi-hop halo expansion."""
     t0, alive, n_eval, rho2_max, sky = time.perf_counter(), None, 0, 0.0, None
@@ -406,6 +632,7 @@ def cut_dag(
         va = np.asarray(res, float)
         return va, va, None
 
+    hm_a = 0.04 if hm_allowance is None else float(hm_allowance)
     for d in range(dag.n_levels) if dag_cull else (dag.n_levels - 1,):
         lv, n = dag.levels[d], len(dag.levels[d]["params"])
         if alive is None:
@@ -422,7 +649,9 @@ def cut_dag(
         thr = float(lv["descent_radius"])
         om2 = max(0.0, 1.0 - thr * thr)
         last_lv = d == dag.n_levels - 1
-        cut_d = here - (0.5 * rho2_max * om2 + 1.5 * thr * math.sqrt(rho2_max * om2))
+        cut_d = here - (
+            0.5 * rho2_max * (om2 + hm_a) + 1.5 * thr * math.sqrt(rho2_max * om2)
+        )
         cut_d -= loglr_region if last_lv else 5.5
         if here - med > 9.0:
             cut_d = max(cut_d, med + (5.0 if last_lv else 3.8))

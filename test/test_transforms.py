@@ -248,6 +248,45 @@ class TestTransforms(unittest.TestCase):
         x_tr = m2.waveform_transforms[0].transform(m2.prior_distribution.cdfinv(z=u_t))
         self.assertLess(np.max(np.abs(x_tr["x"] - (10.0 + 20.0 * u_t))), 1e-6)
 
+        alm = T.SphericalSpinToAlignedLogMag(rmax=0.05)
+        self.assertEqual(alm.independent_uniform_bounds, {"spin1_t": (0.0, 1.0)})
+        rng_s = np.random.default_rng(13)
+        a_v = rng_s.uniform(1e-4, 0.049, 256)
+        p_v = np.arccos(rng_s.uniform(-0.98, 0.98, 256))
+        zt = alm.transform({"spin1_a": a_v, "spin1_polar": p_v})
+        rec = alm.inverse_transform(zt)
+        self.assertLess(np.max(np.abs(rec["spin1_a"] - a_v)), 1e-12)
+        self.assertLess(np.max(np.abs(rec["spin1_polar"] - p_v)), 1e-12)
+        jf = alm.jacobian({"spin1_a": a_v, "spin1_polar": p_v})
+        ji = alm.inverse_jacobian(zt)
+        self.assertLess(np.max(np.abs(jf * ji - 1.0)), 1e-11)
+        eps = 1e-7
+        z0, t0 = zt["spin1_z"][0], zt["spin1_t"][0]
+        ap = alm.inverse_transform({"spin1_z": z0 + eps, "spin1_t": t0})
+        am = alm.inverse_transform({"spin1_z": z0 - eps, "spin1_t": t0})
+        bp = alm.inverse_transform({"spin1_z": z0, "spin1_t": t0 + eps})
+        bm = alm.inverse_transform({"spin1_z": z0, "spin1_t": t0 - eps})
+        fd = (
+            ((ap["spin1_a"] - am["spin1_a"]) * (bp["spin1_polar"] - bm["spin1_polar"]))
+            - (
+                (bp["spin1_a"] - bm["spin1_a"])
+                * (ap["spin1_polar"] - am["spin1_polar"])
+            )
+        ) / (4.0 * eps * eps)
+        self.assertLess(abs(abs(ji[0]) - abs(fd)), 1e-6)
+        a_pr = rng_s.uniform(1e-5, 0.05, 8192)
+        p_pr = np.arccos(rng_s.uniform(-1.0, 1.0, 8192))
+        zt_pr = alm.transform({"spin1_a": a_pr, "spin1_polar": p_pr})
+        self.assertLess(abs(float(np.mean(zt_pr["spin1_t"])) - 0.5), 0.02)
+        self.assertLess(
+            abs(float(np.corrcoef(zt_pr["spin1_z"], zt_pr["spin1_t"])[0, 1])), 0.04
+        )
+        lp_inv = np.log(np.sin(p_pr) / (2.0 * 0.05)) + np.log(
+            np.abs(alm.inverse_jacobian(zt_pr))
+        )
+        lp_exp = np.log(np.log(0.05 / np.abs(zt_pr["spin1_z"])) / (2.0 * 0.05))
+        self.assertLess(np.max(np.abs(lp_inv - lp_exp)), 1e-11)
+
 
 suite = unittest.TestSuite()
 suite.addTest(unittest.TestLoader().loadTestsFromTestCase(TestTransforms))

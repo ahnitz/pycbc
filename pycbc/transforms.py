@@ -3373,6 +3373,85 @@ SphericalBallToCartesianSpin = _inv_cls(
 )
 
 
+class SphericalSpinToAlignedLogMag(BaseTransform):
+    """Converts spherical spin ``(a, polar)`` to ``(z, t)`` with ``t ~ U(0, 1)``."""
+
+    name = "spherical_spin_to_aligned_log_mag"
+
+    def __init__(self, rmax=1.0, **kw):
+        if (rm := float(rmax)) <= 0.0:
+            raise ValueError("Non-positive rmax")
+        self.rmax = rm
+        _bind(self, "a=spin1_a,polar=spin1_polar,z=spin1_z,t=spin1_t", 2, kw)
+        self.bounds = {self._ko[0]: (-rm, rm), self._ko[1]: (0.0, 1.0)}
+        self.independent_uniform_bounds = {self._ko[1]: (0.0, 1.0)}
+
+    @_q
+    def transform(self, maps):
+        np, rm = numpy, self.rmax
+        r, (a, polar) = _in(maps, self._ki)
+        ok = (a > 0.0) & (a <= rm) & (polar >= 0.0) & (polar <= np.pi)
+        z = a * np.cos(polar)
+        az = np.abs(z)
+        t = np.where(
+            (az > 0.0) & (az < rm),
+            np.clip(
+                np.log(np.maximum(a, az) / np.maximum(az, 1e-300))
+                / np.log(rm / np.maximum(az, 1e-300)),
+                0.0,
+                1.0,
+            ),
+            np.where(az == 0.0, 1.0, 0.0),
+        )
+        return _out(self, maps, self._ko, (z, t), r, ok)
+
+    @_q
+    def inverse_transform(self, maps):
+        np, rm = numpy, self.rmax
+        r, (z, t) = _in(maps, self._ko)
+        az = np.abs(z)
+        ok = (az > 0.0) & (az < rm) & (t > 0.0) & (t <= 1.0)
+        az_s = np.maximum(az, 1e-300)
+        a = rm * (az_s / rm) ** (1.0 - np.clip(t, 0.0, 1.0))
+        polar = np.arccos(np.clip(z / np.maximum(a, 1e-300), -1.0, 1.0))
+        return _out(self, maps, self._ki, (a, polar), r, ok)
+
+    @_q
+    def jacobian(self, maps):
+        np, rm = numpy, self.rmax
+        r, (a, polar) = _in(maps, self._ki)
+        z = a * np.cos(polar)
+        az = np.abs(z)
+        ok = (
+            (a > 0.0)
+            & (a <= rm)
+            & (polar > 0.0)
+            & (polar < np.pi)
+            & (az > 0.0)
+            & (az < rm)
+        )
+        j = np.sin(polar) / np.log(rm / np.maximum(az, 1e-300))
+        return _ms(np.where(ok, j, numpy.nan), *r)
+
+    @_q
+    def inverse_jacobian(self, maps):
+        np, rm = numpy, self.rmax
+        r, (z, t) = _in(maps, self._ko)
+        az = np.abs(z)
+        ok = (az > 0.0) & (az < rm) & (t > 0.0) & (t <= 1.0)
+        az_s = np.maximum(az, 1e-300)
+        a = rm * (az_s / rm) ** (1.0 - np.clip(t, 0.0, 1.0))
+        sp = np.sqrt(np.maximum(0.0, 1.0 - (z / np.maximum(a, 1e-300)) ** 2))
+        ok = ok & (sp > 1e-15)
+        ij = np.log(rm / az_s) / np.maximum(sp, 1e-300)
+        return _ms(np.where(ok, ij, numpy.nan), *r)
+
+
+AlignedLogMagToSphericalSpin = _inv_cls(
+    SphericalSpinToAlignedLogMag, "AlignedLogMagToSphericalSpin"
+)
+
+
 # set the inverse of the forward transforms to the inverse transforms
 MchirpQToMass1Mass2.inverse = Mass1Mass2ToMchirpQ
 ChirpDistanceToDistance.inverse = DistanceToChirpDistance
