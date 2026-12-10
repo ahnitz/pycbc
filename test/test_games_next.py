@@ -645,6 +645,27 @@ class TestGamesNext(unittest.TestCase):
             {"mass1": np.array([8.4]), "mass2": np.array([2.1])}, None, wtr
         )
         self.assertIn("mass1", res_inv)
+        pr_sph = JointDistribution(
+            ["mchirp", "q", "spin1_a", "spin1_polar", "spin1_azimuthal"],
+            Uniform(mchirp=(20.0, 35.0)),
+            Uniform(q=(1.0, 3.0)),
+            Uniform(spin1_a=(0.0, 0.9)),
+            Uniform(spin1_polar=(0.1, 3.0)),
+            Uniform(spin1_azimuthal=(0.0, 2.0 * math.pi)),
+        )
+        dag_al = build_overlap_dag(
+            pr_sph,
+            ["mchirp", "q", "spin1_a", "spin1_polar"],
+            "IMRPhenomXAS",
+            30.0,
+            480.0,
+            aLIGOZeroDetHighPower(2049, 0.25, 30.0),
+            [(30.0, 0.7, 10), (30.0, 0.85, 20)],
+            n_stream=40,
+            seed=9,
+            waveform_transforms=wtr,
+        )
+        self.assertGreater(len(dag_al.levels[-1]["params"]), 0)
 
     def test_candb_gmm4_point_free_roundtrip_and_sampler(self):
         from unittest.mock import patch

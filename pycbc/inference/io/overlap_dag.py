@@ -19,6 +19,15 @@ from pycbc.waveform import parameters as wp
 
 _EX = {"distance", "coa_phase", "inclination", "approximant", "f_lower", "f_final"}
 _WFK = tuple(sorted(set(wp.fd_waveform_params) - _EX - {"delta_f"}))
+_ALIGNED_APPS = frozenset(
+    (
+        "TaylorF2",
+        "IMRPhenomXAS",
+        "IMRPhenomD",
+        "IMRPhenomD_NRTidal",
+        "IMRPhenomD_NRTidalv2",
+    )
+)
 DAGCutResult = namedtuple(
     "DAGCutResult",
     "halo_idx leaf_ll leaf_r2 leaf_mass leaf_mu leaf_L leaf_params n_total_leaves "
@@ -81,7 +90,16 @@ def _psd_sqw(psd, fk):
 
 
 def _gen_wf(pd, n, fk, sqw, approx, inc=0.0, mask=None):
-    V, keys = np.empty((n, len(fk)), complex), [k for k in _WFK if k in pd]
+    skip = set()
+    if approx in _ALIGNED_APPS:
+        skip.update(("spin1x", "spin1y", "spin2x", "spin2y"))
+        inc = 0.0
+    if approx in ("IMRPhenomXAS", "IMRPhenomD"):
+        skip.update(("lambda1", "lambda2"))
+    V, keys = (
+        np.empty((n, len(fk)), complex),
+        [k for k in _WFK if k in pd and k not in skip],
+    )
     b = dict(
         approximant=approx,
         inclination=float(inc),
@@ -671,15 +689,7 @@ def make_non_aliased_tier0_scorer(model, dag=None):
         "IMRPhenomPv2_NRTidal": "IMRPhenomD_NRTidal",
         "IMRPhenomPv2_NRTidalv2": "IMRPhenomD_NRTidalv2",
     }
-    _aligned_apps = frozenset(
-        (
-            "TaylorF2",
-            "IMRPhenomXAS",
-            "IMRPhenomD",
-            "IMRPhenomD_NRTidal",
-            "IMRPhenomD_NRTidalv2",
-        )
-    )
+    _aligned_apps = _ALIGNED_APPS
     fk = np.concatenate(fk_p)
     dag_app = str(getattr(dag, "approximant", "") or "")
     src_app = str(stp.get("approximant", dag_app or "IMRPhenomXPHM"))
