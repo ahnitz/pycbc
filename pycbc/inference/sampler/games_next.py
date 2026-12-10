@@ -80,7 +80,7 @@ def _at_tau(st, tau):
 def _init_tau(st0, target, tol=0.10):
     if target <= 0.0 or _ess_lw(st0["logw"]) >= target:
         return 1.0
-    taus = np.linspace(0.0, 1.0, 101)
+    taus = np.linspace(0.05, 1.0, 96)
     esss = np.array([_ess_lw(_at_tau(st0, float(t))) for t in taus])
     esss[~np.isfinite(esss)] = 0.0
     if len(hit := np.nonzero(esss >= target)[0]):
@@ -88,7 +88,7 @@ def _init_tau(st0, target, tol=0.10):
     if (em := float(np.max(esss))) > 0.0:
         near = np.nonzero(esss >= (1.0 - tol) * em)[0]
         return float(taus[near[-1]])
-    return 0.0
+    return 0.05
 
 
 def _step_tau(tau, tau_rounds, last_st, anneal_ess=0.20, anneal_step=0.20, patience=4):
@@ -596,6 +596,7 @@ class GamesNextSampler(BaseSampler):
         self._samples, self._telemetry, self.log_evidence_err = {}, {}, np.nan
         self.log_evidence, self._n_likelihood_evals, self._last_vess = -np.inf, 0, 0.0
         self._defer_blocked, self._defer_trial_mapped = set(), False
+        self._last_gen_ess = None
 
     samples, model_stats = property(lambda s: s._samples), property(lambda self: {})
     niterations = property(lambda self: len(self._samples.get("logwt", [])))
@@ -837,9 +838,31 @@ class GamesNextSampler(BaseSampler):
         )
         return res, pool.cut, pool.io_ms, lq_spec
 
-    def _defer_decide(self, load, cand_groups, gen_eff, pool_eff):
-        """Measured-efficiency deferral with trial protection on all deferrals."""
-        sp = self.sampling_params
+    def _defer_decide(
+        self, load, cand_groups, gen_eff, pool_eff, tau=1.0, indep_u=None
+    ):
+        """Measured-efficiency deferral gated on tau >= 1.0 for trials."""
+        sp, indep_u = self.sampling_params, indep_u or {}
+        for g in cand_groups:
+            idxs = {i for i, _ in g}
+            if (
+                all(
+                    p not in self._dag_dep
+                    and (
+                        load[i] < 0.05
+                        or ((p in indep_u or "azimuthal" in p) and load[i] < 0.15)
+                    )
+                    for i, p in g
+                )
+                and not (idxs <= self._deferred)
+                and frozenset(idxs) not in self._defer_blocked
+                and (len(sp) - len(self._deferred | idxs) >= 2)
+            ):
+                self._deferred |= idxs
+
+        if tau < 1.0:
+            return sorted(self._deferred)
+
         if self._defer_trial is not None:
             got = gen_eff[-1] if gen_eff else 0.0
             base = self._defer_eff_before or 0.0
@@ -857,15 +880,8 @@ class GamesNextSampler(BaseSampler):
             if not paid:
                 return sorted(self._deferred)
 
-        for g in cand_groups:
-            idxs = {i for i, _ in g}
-            if (
-                all(p not in self._dag_dep and load[i] < 0.05 for i, p in g)
-                and not (idxs <= self._deferred)
-                and frozenset(idxs) not in self._defer_blocked
-                and (len(sp) - len(self._deferred | idxs) >= 2)
-            ):
-                self._deferred |= idxs
+        if self._last_gen_ess is not None and self._last_gen_ess < 25.0:
+            return sorted(self._deferred)
 
         unmapped_cand = [
             g
@@ -992,7 +1008,7 @@ class GamesNextSampler(BaseSampler):
             decide_defer
             and prior_sd is not None
             and self.gen_defer > 0
-            and eff_w >= max(40.0, 3.0 * d)
+            and eff_w >= max(20.0, 3.0 * d)
             and cand_groups
         ):
             scale = np.where(
@@ -1007,7 +1023,9 @@ class GamesNextSampler(BaseSampler):
             informative = lam < 0.8
             if np.any(informative):
                 load = np.abs(vecs_e[:, informative]).max(axis=1)
-                defer = self._defer_decide(load, cand_groups, gen_eff, pool_eff)
+                defer = self._defer_decide(
+                    load, cand_groups, gen_eff, pool_eff, tau=tau, indep_u=indep_u
+                )
         mod_i = [i for i in range(d) if i not in defer]
         slo, shi = lo[mod_i].copy(), hi[mod_i].copy()
         for k, j in enumerate(mod_i):
@@ -1123,6 +1141,7 @@ class GamesNextSampler(BaseSampler):
         self._defer_eff_before = None
         self._defer_frozen = False
         self._defer_blocked = set()
+        self._last_gen_ess = None
         cand_groups = self._eligible_defer_groups(indep_u)
         (box, m_col), em = self._box_spec(pr_sp), getattr(m, "extrinsic_marg", None)
 
@@ -1234,18 +1253,37 @@ class GamesNextSampler(BaseSampler):
                 )
             switched = True
 
-        max_rounds = (
-            self.n_amis_rounds + 6
-            if self.n_amis_rounds >= 2
-            else (self.n_amis_rounds + (1 if pool is not None else 0))
+        max_anneal, max_pool = 8, 6
+        min_tau1 = (
+            min(self.n_amis_rounds, 3)
+            if self.n_amis_rounds >= 3
+            else self.n_amis_rounds
         )
+        max_tau1 = self.n_amis_rounds + (
+            2 if self.n_amis_rounds >= 4 else (1 if self.n_amis_rounds >= 2 else 0)
+        )
+        max_total = max_pool + max_anneal + max_tau1 + 2
         can_anneal = bool(self.gen_anneal) and self.n_amis_rounds >= 2
         min_pool_switch = 1 if self.n_amis_rounds <= 2 else 3
         last_eff, gen_rounds, pool_rounds = 0.0, 0, 0
+        anneal_done, tau1_done, best_tau1_eff, no_gain = 0, 0, 0.0, 0
+        ess_tot = 0.0
         ess_tgt = min(1500.0, 1.5 * n_a)
         r_idx = 0
-        while r_idx < max_rounds or (
-            can_anneal and tau < 1.0 and r_idx < max_rounds + 6
+        while r_idx < max_total and (
+            (not switched and not pool_dead and pool_rounds < max_pool)
+            or (tau < 1.0 and anneal_done < max_anneal)
+            or (
+                tau >= 1.0
+                and tau1_done < max_tau1
+                and not (
+                    tau1_done >= min_tau1
+                    and (
+                        (last_eff >= self.target_ess and ess_tot >= ess_tgt)
+                        or (no_gain >= 3 and last_eff >= 0.30)
+                    )
+                )
+            )
         ):
             use_gen = pool_dead or switched
             if not use_gen and pool is not None:
@@ -1316,9 +1354,11 @@ class GamesNextSampler(BaseSampler):
                     strata.append(st_g)
                     gen_st.append(st_g)
                     gen_rounds += 1
+                    self._last_gen_ess = float(st_g["ess"])
                     last_eff = st_g["ess"] / max(len(xr), 1)
                     gen_eff.append(last_eff)
                     if tau < 1.0 and self.gen_anneal:
+                        anneal_done += 1
                         tau, tau_rounds = _step_tau(
                             tau,
                             tau_rounds,
@@ -1327,8 +1367,16 @@ class GamesNextSampler(BaseSampler):
                             self.gen_anneal_step,
                             self.gen_anneal_patience,
                         )
-                    elif last_eff >= 0.10 and sum(s["ess"] for s in strata) >= thr_w:
-                        warm.append(st_g)
+                        if tau < 1.0 and anneal_done >= max_anneal:
+                            tau = 1.0
+                    else:
+                        tau1_done += 1
+                        if last_eff > best_tau1_eff + 0.015:
+                            best_tau1_eff, no_gain = last_eff, 0
+                        else:
+                            no_gain += 1
+                        if last_eff >= 0.10 and sum(s["ess"] for s in strata) >= thr_w:
+                            warm.append(st_g)
                     log.info(
                         "AMIS gen r=%d eff=%.3f ess=%.1f tau=%.3f defer=%s",
                         r_idx,
@@ -1339,6 +1387,12 @@ class GamesNextSampler(BaseSampler):
                     )
                 else:
                     gen_rounds += 1
+                    if tau < 1.0:
+                        anneal_done += 1
+                        if anneal_done >= max_anneal:
+                            tau = 1.0
+                    else:
+                        tau1_done += 1
 
             if strata:
                 new_p = self._fit_prop(
@@ -1359,17 +1413,23 @@ class GamesNextSampler(BaseSampler):
             if not pool_dead and self.gen_switch_ess > 0:
                 if not switched:
                     pe = pool_eff or 0.0
-                    low_pf = not getattr(pool, "has_points", True) and pe < 0.15
+                    min_pf = 1 if self.n_amis_rounds <= 2 else 2
+                    low_pf = (
+                        not getattr(pool, "has_points", True)
+                        and pe < 0.15
+                        and pool_rounds >= min_pf
+                    )
                     low_pool_switch = (
                         self.n_amis_rounds <= 2 and pool_rounds >= 1
                     ) or (
                         ess_tot >= 1.0
-                        and (
-                            (pool_rounds >= 1 and low_pf)
-                            or (pool_rounds >= min_pool_switch and pe < 0.05)
-                        )
+                        and (low_pf or (pool_rounds >= min_pool_switch and pe < 0.05))
                     )
-                    if (ess_tot >= switch_at or low_pool_switch) and prop is not None:
+                    if (
+                        ess_tot >= switch_at
+                        or low_pool_switch
+                        or pool_rounds >= max_pool
+                    ) and prop is not None:
                         switched, switch_bad = True, 0
                         log.info(
                             "Switching to kernel at r=%d ESS=%.1f (pool_eff=%.3f)",
@@ -1377,7 +1437,7 @@ class GamesNextSampler(BaseSampler):
                             ess_tot,
                             pool_eff or 0.0,
                         )
-                elif pool_eff is not None and gen_eff:
+                elif tau >= 1.0 and pool_eff is not None and gen_eff:
                     if gen_eff[-1] >= pool_eff:
                         switch_bad = 0
                     else:
@@ -1394,12 +1454,9 @@ class GamesNextSampler(BaseSampler):
 
             r_idx += 1
             if (
-                r_idx >= self.n_amis_rounds
-                and (switched or pool_dead)
-                and tau >= 1.0
-                and gen_rounds >= 2
-                and last_eff >= self.target_ess
-                and ess_tot >= ess_tgt
+                not switched
+                and self.gen_switch_ess <= 0
+                and r_idx >= self.n_amis_rounds
             ):
                 break
 

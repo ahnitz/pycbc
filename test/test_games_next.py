@@ -396,8 +396,8 @@ class TestGamesNext(unittest.TestCase):
                 m_sp,
                 dag_file=dag_sp.save(f"{td}/sp.hdf"),
                 n_amis_samples=96,
-                n_amis_rounds=2,
-                n_prod_samples=128,
+                n_amis_rounds=3,
+                n_prod_samples=192,
                 seed=13,
             )
             res_sp, cut_sp, _, lq_sp = smp_sp._seed_from_dag()
@@ -570,6 +570,21 @@ class TestGamesNext(unittest.TestCase):
         self.assertIn(0, smp_d._deferred)
         d2 = smp_d._defer_decide(load, cands, [0.09, 0.08, 0.08], 0.30)
         self.assertTrue(smp_d._defer_frozen and 0 not in d2)
+        # tau < 1.0 must never start/blocklist a trial, but batch-defers nuisance
+        smp_d._deferred, smp_d._defer_trial = set(), None
+        smp_d._defer_blocked, smp_d._defer_frozen = set(), False
+        cands_t = [[(0, "x")], [(1, "y")], [(2, "spin1_azimuthal")], [(3, "z_u")]]
+        d_low = smp_d._defer_decide(
+            np.array([0.8, 0.12, 0.11, 0.12]),
+            cands_t,
+            [0.05, 0.04],
+            0.30,
+            tau=0.3,
+            indep_u={"z_u": (-1.0, 1.0)},
+        )
+        self.assertEqual(set(d_low), {2, 3})
+        self.assertIsNone(smp_d._defer_trial)
+        self.assertEqual(smp_d._defer_blocked, set())
 
     def test_precessing_hm_2pol_leaf_rescorer(self):
         cp, data, psds, inj = _bbh_cfg(with_st=False)
