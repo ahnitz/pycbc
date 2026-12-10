@@ -839,19 +839,44 @@ class GamesNextSampler(BaseSampler):
         return res, pool.cut, pool.io_ms, lq_spec
 
     def _defer_decide(
-        self, load, cand_groups, gen_eff, pool_eff, tau=1.0, indep_u=None
+        self,
+        load,
+        cand_groups,
+        gen_eff,
+        pool_eff,
+        tau=1.0,
+        indep_u=None,
+        var_ratio=None,
+        eff_w=None,
     ):
         """Measured-efficiency deferral gated on tau >= 1.0 for trials."""
         sp, indep_u = self.sampling_params, indep_u or {}
+        if var_ratio is None:
+            vr = np.ones(len(sp), float)
+        else:
+            vr = np.asarray(var_ratio, float)
+        eff_now = 100.0 if eff_w is None else float(eff_w)
+
+        def _is_unmapped(p):
+            return p not in self._dag_dep or p in indep_u or "azimuthal" in p
+
+        if tau >= 1.0 and eff_now >= max(60.0, 5.0 * len(sp)):
+            for g in cand_groups:
+                idxs = {i for i, _ in g}
+                if (
+                    idxs <= self._deferred
+                    and idxs != self._defer_trial
+                    and any(vr[i] < 0.45 for i, _ in g)
+                ):
+                    self._deferred -= idxs
+                    self._defer_blocked.add(frozenset(idxs))
+
+        fast_thr = 0.75 * float(self.gen_defer)
         for g in cand_groups:
             idxs = {i for i, _ in g}
             if (
                 all(
-                    p not in self._dag_dep
-                    and (
-                        load[i] < 0.05
-                        or ((p in indep_u or "azimuthal" in p) and load[i] < 0.15)
-                    )
+                    _is_unmapped(p) and load[i] < fast_thr and vr[i] > 0.65
                     for i, p in g
                 )
                 and not (idxs <= self._deferred)
@@ -887,9 +912,7 @@ class GamesNextSampler(BaseSampler):
             g
             for g in cand_groups
             if all(
-                p not in self._dag_dep
-                and i not in self._deferred
-                and load[i] < self.gen_defer
+                _is_unmapped(p) and i not in self._deferred and load[i] < self.gen_defer
                 for i, p in g
             )
             and frozenset(i for i, _ in g) not in self._defer_blocked
@@ -903,13 +926,18 @@ class GamesNextSampler(BaseSampler):
             self._defer_eff_before = gen_eff[-1] if gen_eff else 0.0
             return sorted(self._deferred)
 
-        if self._defer_frozen or pool_eff is None:
+        if self._defer_frozen:
             return sorted(self._deferred)
         recent = gen_eff[-self.DEFER_PATIENCE :]
+        low_pool = (
+            pool_eff is not None
+            and pool_eff >= 0.05
+            and all(e < pool_eff / self.DEFER_RATIO for e in recent)
+        )
         if (
             len(recent) < self.DEFER_PATIENCE
-            or not all(e < pool_eff / self.DEFER_RATIO for e in recent)
             or recent[-1] > recent[0]
+            or not (low_pool or all(e < 0.25 for e in recent))
         ):
             return sorted(self._deferred)
 
@@ -990,11 +1018,25 @@ class GamesNextSampler(BaseSampler):
         if nz < 2:
             return None
         eff_w = _ess(w)
-        n = min(int(self.max_centres), len(x_cat), nz)
-        if n < len(x_cat):
-            ord_i = rng.choice(len(x_cat), size=n, replace=False, p=w)
+        s_idx = np.argsort(w)[::-1]
+        cw_cum = np.cumsum(w[s_idx])
+        m_keep = int(np.searchsorted(cw_cum, 0.995)) + 1
+        n_eff_cap = max(max(32, 3 * d), int(round(2.5 * eff_w)))
+        m_keep = min(
+            len(x_cat),
+            nz,
+            n_eff_cap,
+            max(m_keep, min(len(x_cat), nz, max(32, 3 * d))),
+        )
+        if m_keep <= int(self.max_centres):
+            ord_i = s_idx[:m_keep]
         else:
-            ord_i = np.arange(len(x_cat))
+            p_top = w[s_idx[:m_keep]]
+            p_top = p_top / max(float(p_top.sum()), 1e-30)
+            ord_i = rng.choice(
+                s_idx[:m_keep], size=int(self.max_centres), replace=False, p=p_top
+            )
+        n = len(ord_i)
         xw = x_cat.copy()
         if m_col is not None:
             xw[:, m_col] = np.abs(xw[:, m_col])
@@ -1008,23 +1050,37 @@ class GamesNextSampler(BaseSampler):
             decide_defer
             and prior_sd is not None
             and self.gen_defer > 0
-            and eff_w >= max(20.0, 3.0 * d)
+            and eff_w >= max(30.0, 3.0 * d)
             and cand_groups
         ):
             scale = np.where(
                 prior_sd > 0, prior_sd, np.maximum(np.std(xw, axis=0), 1e-12)
             )
             try:
-                lam, vecs_e = np.linalg.eigh(
-                    np.atleast_2d(np.cov((xw / scale).T, aweights=w))
-                )
+                cov_s = np.atleast_2d(np.cov((xw / scale).T, aweights=w))
+                lam, vecs_e = np.linalg.eigh(cov_s)
+                var_ratio = np.diag(cov_s)
             except (np.linalg.LinAlgError, ValueError):
-                lam, vecs_e = np.ones(d), np.eye(d)
-            informative = lam < 0.8
+                lam, vecs_e, var_ratio = np.ones(d), np.eye(d), np.ones(d)
+            lam_cut = min(
+                0.8,
+                max(
+                    0.35,
+                    0.85 * (1.0 - math.sqrt(min(0.8, d / max(eff_w, 1.0)))) ** 2,
+                ),
+            )
+            informative = lam < lam_cut
             if np.any(informative):
                 load = np.abs(vecs_e[:, informative]).max(axis=1)
                 defer = self._defer_decide(
-                    load, cand_groups, gen_eff, pool_eff, tau=tau, indep_u=indep_u
+                    load,
+                    cand_groups,
+                    gen_eff,
+                    pool_eff,
+                    tau=tau,
+                    indep_u=indep_u,
+                    var_ratio=var_ratio,
+                    eff_w=eff_w,
                 )
         mod_i = [i for i in range(d) if i not in defer]
         slo, shi = lo[mod_i].copy(), hi[mod_i].copy()

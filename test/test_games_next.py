@@ -585,6 +585,55 @@ class TestGamesNext(unittest.TestCase):
         self.assertEqual(set(d_low), {2, 3})
         self.assertIsNone(smp_d._defer_trial)
         self.assertEqual(smp_d._defer_blocked, set())
+        # (a) indep_u param (spin1_t) is batch-deferred even when in _dag_dep
+        smp_d._dag_dep = {"x", "y", "spin1_t"}
+        smp_d._deferred, smp_d._defer_trial = set(), None
+        smp_d._defer_blocked, smp_d._defer_frozen = set(), False
+        cands_iu = [[(0, "x")], [(1, "y")], [(2, "spin1_t")], [(3, "z_u")]]
+        d_iu = smp_d._defer_decide(
+            np.array([0.8, 0.7, 0.12, 0.10]),
+            cands_iu,
+            [0.05, 0.05],
+            0.30,
+            tau=0.4,
+            indep_u={"spin1_t": (0.0, 1.0), "z_u": (-1.0, 1.0)},
+            var_ratio=np.array([0.2, 0.2, 0.9, 0.9]),
+            eff_w=80.0,
+        )
+        self.assertEqual(set(d_iu), {2, 3})
+        # (b) Safety hysteresis un-defers once at tau=1.0 when var_ratio < 0.45
+        d_hy = smp_d._defer_decide(
+            np.array([0.8, 0.7, 0.05, 0.10]),
+            cands_iu,
+            [0.05, 0.05],
+            0.30,
+            tau=1.0,
+            indep_u={"spin1_t": (0.0, 1.0), "z_u": (-1.0, 1.0)},
+            var_ratio=np.array([0.2, 0.2, 0.30, 0.9]),
+            eff_w=80.0,
+        )
+        self.assertNotIn(2, d_hy)
+        self.assertIn(frozenset({2}), smp_d._defer_blocked)
+        # (c) m_keep trimming + Marchenko-Pastur lam_cut inside _fit_prop
+        pts_fp = rng.uniform(-3.5, 3.5, size=(120, 4))
+        lw_fp = np.full(120, -30.0)
+        lw_fp[:40] = -0.1 * (pts_fp[:40, 0] ** 2 + pts_fp[:40, 1] ** 2)
+        st_fp = {"x": pts_fp, "logw": lw_fp, "loglr": lw_fp}
+        smp_d._deferred, smp_d._defer_trial = set(), None
+        smp_d._defer_blocked, smp_d._defer_frozen = set(), False
+        smp_d._dag_dep = {"x", "y"}
+        prop_fp = smp_d._fit_prop(
+            [st_fp],
+            (np.full(4, -4.0), np.full(4, 4.0), ()),
+            None,
+            np.array([8.0 / math.sqrt(12.0)] * 3 + [2.0 / math.sqrt(12.0)]),
+            tau=1.0,
+            indep_u={"z_u": (-1.0, 1.0)},
+            cand_groups=cands,
+            gen_eff=[0.1, 0.1],
+            pool_eff=0.3,
+        )
+        self.assertIsNotNone(prop_fp)
 
     def test_precessing_hm_2pol_leaf_rescorer(self):
         cp, data, psds, inj = _bbh_cfg(with_st=False)

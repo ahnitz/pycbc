@@ -877,7 +877,7 @@ def cut_dag(
             0.5 * rho2_max * (om2 + hm_a) + 1.5 * thr * math.sqrt(rho2_max * om2)
         )
         cut_d -= loglr_region if last_lv else 5.5
-        if here - med > 16.0:
+        if here - med > 9.0:
             cut_d = max(cut_d, med + (5.0 if last_lv else 3.8))
         alive = np.zeros(n, bool)
         alive[idx[ll_r2 >= cut_d]] = True
@@ -889,7 +889,7 @@ def cut_dag(
     r_leaf = float(dag.levels[-1]["match_threshold"])
     om2_l = max(0.0, 1.0 - r_leaf * r_leaf)
     cut_l = best_r2 - loglr_region - 1.5 - 0.5 * rho2_max * (om2_l + hm_a)
-    cut_l = max(cut_l, last_med + 4.5) if best_r2 - last_med > 16.0 else cut_l
+    cut_l = max(cut_l, last_med + 5.0) if best_r2 - last_med > 9.0 else cut_l
     passed = np.nonzero(l_r2 >= cut_l)[0]
     if not len(passed):
         passed = np.array([int(last_idx[int(np.argmax(last_r2))])], "i8")
@@ -903,7 +903,7 @@ def cut_dag(
             rho2_2 = max(rho2_max, 2.0 * max(0.0, best_2 - last_med))
             hm_2 = min(hm_a, 0.10)
             cut_2 = best_2 - loglr_region - 1.5 - 0.5 * rho2_2 * (om2_l + hm_2)
-            if best_2 - last_med > 16.0:
+            if best_2 - last_med > 9.0:
                 cut_2 = max(cut_2, last_med + 4.5)
             kept = cand_p[r2_2 >= cut_2]
             passed = kept if len(kept) else cand_p[[int(np.nanargmax(r2_2))]]
