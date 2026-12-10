@@ -71,14 +71,29 @@ def _at_tau(st, tau):
 def _init_tau(st0, target):
     if _ess_lw(st0["logw"]) >= target:
         return 1.0
-    taus = np.linspace(0.0, 1.0, 101)
+    taus = np.linspace(0.05, 1.0, 96)
     esss = np.array([_ess_lw(_at_tau(st0, float(t))) for t in taus])
     esss[~np.isfinite(esss)] = 0.0
+    ll = st0.get("loglr")
+    ok = np.isfinite(st0["logw"]) & np.isfinite(ll) if ll is not None else None
+    if ok is not None and np.any(ok):
+        ll_max, ll_med = float(np.max(ll[ok])), float(np.median(ll[ok]))
+        if ll_max - ll_med > 6.0:
+            ll_ok, thr = ll[ok], ll_med + 0.50 * (ll_max - ll_med)
+            valid = np.zeros(len(taus), bool)
+            for j, t in enumerate(taus):
+                lwt = _at_tau(st0, float(t))[ok]
+                if np.any(np.isfinite(lwt)):
+                    wt = np.exp(lwt - float(np.max(lwt)))
+                    m_ll = float(np.dot(wt, ll_ok) / max(float(wt.sum()), 1e-30))
+                    valid[j] = m_ll >= thr
+            valid[-1] = True
+            esss = np.where(valid, esss, 0.0)
     if len(hit := np.nonzero(esss >= target)[0]):
-        return float(taus[hit[-1]])
+        return max(0.05, float(taus[hit[-1]]))
     if (em := float(np.max(esss))) > 0.0:
         near = np.nonzero(esss >= 0.95 * em)[0]
-        return max(0.02, float(taus[near[-1]]))
+        return max(0.05, float(taus[near[-1]]))
     return 1.0
 
 
@@ -432,11 +447,21 @@ class GamesNextSampler(BaseSampler):
             exr,
             hm_allowance=hm_a,
         )
-        ml = float(np.max(cut.leaf_ll))
-        wl = cut.leaf_mass * (
-            np.exp(0.5 * (cut.leaf_ll - ml)) if np.isfinite(ml) else 1.0
-        )
-        wl_n = wl / max(float(wl.sum()), 1e-30)
+        fin = np.isfinite(cut.leaf_ll)
+        if np.any(fin):
+            ml = float(np.max(cut.leaf_ll[fin]))
+            med = float(np.median(cut.leaf_ll[fin]))
+            span = max(ml - med, 1.0)
+            b_hi, b_lo = min(1.0, 14.0 / span), min(0.5, 4.0 / span)
+            ll_s = np.where(fin, cut.leaf_ll - ml, -np.inf)
+            w_hi = cut.leaf_mass * np.exp(b_hi * ll_s)
+            w_lo = cut.leaf_mass * np.exp(b_lo * ll_s)
+            p_hi = w_hi / max(float(w_hi.sum()), 1e-30)
+            p_lo = w_lo / max(float(w_lo.sum()), 1e-30)
+            wl_n = 0.60 * p_hi + 0.40 * p_lo
+            wl_n /= max(float(wl_n.sum()), 1e-30)
+        else:
+            wl_n = cut.leaf_mass / max(float(cut.leaf_mass.sum()), 1e-30)
         picks = rng.choice(len(cut.halo_idx), size=n_a, p=wl_n)
         t0_io, io_ms = time.perf_counter(), 0.0
         if dag.has_leaf_points:
@@ -514,12 +539,16 @@ class GamesNextSampler(BaseSampler):
         )
         lo, hi, phis = box
         xs, ws = [], []
+        skip_low = tau >= 1.0 and sum(
+            float(s.get("ess", 0.0)) for s in strata if float(s.get("tau", 1.0)) >= 1.0
+        ) >= 150.0
         for s in strata:
             if not len(s["x"]):
                 continue
             lw_t = _at_tau(s, tau)
             ess_t = _ess_lw(lw_t)
-            if ess_t <= 0.0:
+            low_t = skip_low and float(s.get("tau", 1.0)) < 1.0 and ess_t < 5.0
+            if ess_t <= 0.0 or low_t:
                 continue
             ok_s = np.isfinite(lw_t)
             w_s = np.where(
@@ -570,7 +599,7 @@ class GamesNextSampler(BaseSampler):
             )
         defer = []
         if (
-            tau >= 1.0
+            tau >= 0.15
             and prior_sd is not None
             and self.gen_defer > 0
             and eff_w >= max(40.0, 3.0 * d)
@@ -592,11 +621,12 @@ class GamesNextSampler(BaseSampler):
             if np.any(informative):
                 load = np.abs(vecs_e[:, informative]).max(axis=1)
                 vset = set(m.variable_params)
+                defer_thr = self.gen_defer if tau >= 1.0 else 0.75 * self.gen_defer
                 cand = {
                     sp[j]
                     for j in range(d)
                     if prior_sd[j] > 0
-                    and load[j] < self.gen_defer
+                    and load[j] < defer_thr
                     and (sp[j] in vset or sp[j] in indep_u)
                 }
                 pcs = [
@@ -731,8 +761,6 @@ class GamesNextSampler(BaseSampler):
                 m.update(**self._to_dict(vv))
                 fv = np.array([vv], float) if np.isfinite(m.logprior) else fv
         iv0, strata, warm, prop = np.vstack([fv, iv])[:n_a], [], [], None
-        if em is not None and not use_3d:
-            em.freeze_sky_cache = True
         n_q = self.k_ext if use_3d else int(self.extrinsic_rqmc_samples)
         u_crn = (
             _sob(4 if use_3d else 5, n_q, self.seed + 31) if em is not None else None
@@ -766,6 +794,7 @@ class GamesNextSampler(BaseSampler):
             return {"x": bx, "logw": lw, "loglr": bll, "ess": _ess_lw(lw)}
 
         if (st0 := _eval_batch(iv0, is_seed=True)) is not None:
+            st0["tau"] = 1.0
             strata.append(st0)
             tau = _init_tau(st0, target=min(256.0, 0.35 * n_a))
             prop = self._fit_prop(
@@ -780,43 +809,75 @@ class GamesNextSampler(BaseSampler):
             )
         else:
             tau = 1.0
-        did_anneal, tau_rounds, tau1_done, last_eff = tau < 1.0, 0, 0, 0.0
-        r_idx, max_rounds = 0, self.n_amis_rounds + 10
-        while r_idx < max_rounds and (
-            r_idx < self.n_amis_rounds
-            or (
-                did_anneal
-                and (tau < 1.0 or (tau1_done < 5 and last_eff < self.target_ess))
+        tau_rounds, tau1_done, last_eff = 0, 0, 0.0
+        anneal_done, max_anneal = 0, 8
+        tau1_ess_sum, best_tau1_eff, no_gain = 0.0, 0.0, 0
+        min_tau1 = (
+            min(self.n_amis_rounds, 3)
+            if self.n_amis_rounds >= 3
+            else self.n_amis_rounds
+        )
+        max_tau1 = self.n_amis_rounds + (2 if self.n_amis_rounds >= 4 else 0)
+        r_idx = 0
+        ess_tgt = min(1500.0, 1.5 * n_a)
+        while (tau < 1.0 and anneal_done < max_anneal) or (
+            tau >= 1.0
+            and tau1_done < max_tau1
+            and not (
+                tau1_done >= min_tau1
+                and (
+                    (last_eff >= self.target_ess and tau1_ess_sum >= ess_tgt)
+                    or (no_gain >= 2 and last_eff >= 0.30)
+                )
             )
         ):
             xr = iv0 if prop is None else prop[0](n_a)
             if (st_r := _eval_batch(xr, is_seed=False)) is not None:
+                st_r["tau"] = float(tau)
                 strata.append(st_r)
                 last_eff = st_r["ess"] / max(len(xr), 1)
+                tau_eff = _ess_lw(_at_tau(st_r, tau)) / max(len(xr), 1)
                 if tau < 1.0:
+                    anneal_done += 1
                     tau, tau_rounds = _step_tau(tau, tau_rounds, st_r)
+                    if tau < 1.0 and anneal_done >= max_anneal:
+                        tau = 1.0
                 else:
                     tau1_done += 1
+                    tau1_ess_sum += st_r["ess"]
+                    if last_eff > best_tau1_eff + 0.015:
+                        best_tau1_eff, no_gain = last_eff, 0
+                    else:
+                        no_gain += 1
                     if last_eff >= 0.10 and sum(s["ess"] for s in strata) >= thr_w:
                         warm.append(st_r)
                 prop = self._fit_prop(
                     strata, box, m_col, prior_sd, tau=tau, indep_u=indep_u
                 )
                 log.info(
-                    "AMIS r=%d eff=%.3f ess=%.1f tau=%.3f defer=%s",
+                    "AMIS r=%d eff=%.3f tau_eff=%.3f ess=%.1f tau=%.3f defer=%s",
                     r_idx,
                     last_eff,
+                    tau_eff,
                     st_r["ess"],
                     tau,
                     self._last_defer,
                 )
+            elif tau < 1.0:
+                anneal_done += 1
+                if anneal_done >= max_anneal:
+                    tau = 1.0
+                    if strata:
+                        prop = self._fit_prop(
+                            strata, box, m_col, prior_sd, tau=1.0, indep_u=indep_u
+                        )
+            else:
+                tau1_done += 1
             r_idx += 1
         if strata and tau < 1.0:
             prop = self._fit_prop(
                 strata, box, m_col, prior_sd, tau=1.0, indep_u=indep_u
             )
-        if em is not None:
-            em.freeze_sky_cache = False
         self._amis_info = {
             "dag_n_leaves": dag_n_leaves,
             "amis_rounds": int(r_idx),

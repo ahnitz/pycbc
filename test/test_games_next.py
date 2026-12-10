@@ -439,6 +439,96 @@ class TestGamesNext(unittest.TestCase):
         self.assertLess(abs(smp.log_evidence), 0.05)
         self.assertLess(smp._telemetry["pareto_k"], 0.5)
 
+    def test_anneal_tau_floor_defer_and_seed_mixture(self):
+        rng = np.random.default_rng(7)
+        ll = np.r_[np.zeros(950), np.full(50, 20.0)]
+        st0 = {"logw": ll - 2.0, "loglr": ll}
+        tau0 = gn._init_tau(st0, target=256.0)
+        self.assertGreaterEqual(tau0, 0.05)
+        lwt = gn._at_tau(st0, tau0)
+        wt = np.exp(lwt - float(np.max(lwt)))
+        wmean_ll = float(np.dot(wt, ll) / np.sum(wt))
+        self.assertGreaterEqual(wmean_ll, 10.0)
+        self.assertEqual(gn._init_tau({"logw": np.full(10, -np.inf)}, 5.0), 1.0)
+
+        pr = JointDistribution(
+            ["x", "y", "z_u"],
+            Uniform(x=(-5, 5)),
+            Uniform(y=(-5, 5)),
+            Uniform(z_u=(-1, 1)),
+        )
+        m = TwoModeBananaModel(["x", "y", "z_u"], prior=pr)
+        smp = gn.GamesNextSampler(m, seed=11)
+        box, m_col = smp._box_spec()
+        psd, _ = smp._sampling_prior_stats({})
+        x = np.column_stack(
+            [
+                rng.normal(1.8, 0.2, 400),
+                rng.normal(-0.5, 0.2, 400),
+                rng.uniform(-1.0, 1.0, 400),
+            ]
+        )
+        lw = np.zeros(400)
+        smp._fit_prop(
+            [{"x": x, "logw": lw, "loglr": lw, "tau": 0.5}], box, m_col, psd, tau=0.5
+        )
+        self.assertEqual(smp._last_defer, ["z_u"])
+
+        from unittest.mock import patch
+
+        n_lf = 51
+        pts = np.vstack(
+            [np.full((n_lf - 1, 2), 10.0, "f4"), np.full((1, 2), 1.0, "f4")]
+        )
+        l0 = {"f_low_eval": 20.0, "match_threshold": 0.7, "descent_radius": 0.7}
+        l0["params"] = pts[:1]
+        l1 = dict(
+            f_low_eval=20.0,
+            match_threshold=0.9,
+            descent_radius=0.9,
+            params=pts,
+            parents=np.zeros(n_lf, "u4"),
+            parent_offset=np.arange(n_lf + 1, dtype="u8"),
+        )
+        dag = OverlapDAG(
+            param_names=["x", "y"],
+            approximant="None",
+            f_lower=20.0,
+            f_high=500.0,
+            levels=[l0, l1],
+            leaf_prior_mass=np.r_[np.full(n_lf - 1, 250.0), [1.0]],
+            leaf_neighbors=np.zeros(1, "u4"),
+            leaf_neighbor_offset=np.zeros(n_lf + 1, "u8"),
+            leaf_points=pts,
+            leaf_point_offset=np.arange(n_lf + 1, dtype="u8"),
+        )
+        cut_mock = gn.odag.DAGCutResult(
+            np.arange(n_lf, dtype="i8"),
+            np.r_[np.full(n_lf - 1, 2.0), [25.0]],
+            np.r_[np.full(n_lf - 1, 2.0), [25.0]],
+            dag.leaf_prior_mass,
+            pts.astype(float),
+            np.broadcast_to(np.eye(2), (n_lf, 2, 2)),
+            pts,
+            n_lf,
+            n_lf,
+            n_lf,
+            n_lf,
+            None,
+            None,
+            None,
+            0.0,
+        )
+        pr_xy = JointDistribution(["x", "y"], Uniform(x=(0, 12)), Uniform(y=(0, 12)))
+        m_xy = TwoModeBananaModel(["x", "y"], prior=pr_xy)
+        with tempfile.TemporaryDirectory() as td:
+            smp_seed = gn.GamesNextSampler(
+                m_xy, dag_file=dag.save(f"{td}/mix.hdf"), n_amis_samples=200, seed=5
+            )
+            with patch.object(gn.odag, "cut_dag", return_value=cut_mock):
+                res_s, _, _, _ = smp_seed._seed_from_dag()
+            self.assertGreater(int(np.count_nonzero(res_s[:, 0] < 2.0)), 100)
+
 
 if __name__ == "__main__":
     s = unittest.defaultTestLoader.loadTestsFromTestCase(TestGamesNext)
