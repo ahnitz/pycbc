@@ -508,6 +508,71 @@ class TestExtrinsicRQMC(unittest.TestCase):
         self.assertTrue(np.isfinite(rec["loglr"]))
         em.sky_mode = "hybrid"
 
+    def test_precessing_weak_third_ifo_peak_and_d2_refinement(self):
+        rng = np.random.default_rng(404)
+        inj = dict(
+            mass1=15.0,
+            mass2=4.5,
+            spin1x=0.45,
+            spin1y=-0.3,
+            spin1z=0.5,
+            spin2z=-0.05,
+            inclination=0.9,
+            coa_phase=1.1,
+            f_ref=20.0,
+        )
+        dfs, psds, ev, _, _, _ = _make_network_data(
+            "IMRPhenomXPHM",
+            inj,
+            20.0,
+            512.0,
+            8.0,
+            9.5,
+            dets=("H1", "L1", "V1"),
+            ra=5.6,
+            dec=0.74,
+            pol=1.56,
+        )
+        psds["V1"] = psds["V1"] * 9.0
+        for det_k, fs in dfs.items():
+            sig_std = np.sqrt(psds[det_k].numpy() / (4.0 * fs.delta_f))
+            noise = (
+                rng.standard_normal(len(fs)) + 1j * rng.standard_normal(len(fs))
+            ) * sig_std
+            noise[fs.sample_frequencies.numpy() < 20.0] = 0.0
+            dfs[det_k] = FrequencySeries(fs.numpy() + noise, fs.delta_f, fs.epoch)
+        pr = _full_prior()
+        kw = dict(
+            low_frequency_cutoff=dict.fromkeys(("H1", "L1", "V1"), 20.0),
+            high_frequency_cutoff=dict.fromkeys(("H1", "L1", "V1"), 512.0),
+            psds=psds,
+            static_params={"approximant": "IMRPhenomXPHM"},
+            fiducial_params=dict(inj),
+            prior=pr,
+            epsilon=0.05,
+            max_bin_df=6.0,
+            reference_distance=100.0,
+            marginalize_phase=False,
+            marginalize_extrinsic_rqmc=True,
+            extrinsic_rqmc_samples=64,
+            extrinsic_rqmc_seed=202607,
+            marginalize_reconstruct="phase",
+        )
+        rb = Relative(list(pr.variable_args), dfs, **kw)
+        em, st = rb.extrinsic_marg, rb.prepare_intrinsic(ev)
+        tpk, _, r2pk = rb.dominant_snr_peaks(st, em.tc_min - 0.04, em.tc_max + 0.04)
+        self.assertLess(r2pk["V1"], 16.0)
+        self.assertFalse(em._use_b1_sky(r2pk, tpk))
+        em.sky_mode = "hybrid"
+        vals = [em.marginalize(ev, state=st, n_rqmc=64) for _ in range(12)]
+        self.assertGreater(float(np.median([v[1]["vess"] for v in vals])), 4.0)
+        l_hyb = float(em.marginalize(ev, state=st, n_rqmc=1024)[0])
+        em.sky_mode = "b1"
+        l_b1 = float(
+            np.mean([em.marginalize(ev, state=st, n_rqmc=2048)[0] for _ in range(4)])
+        )
+        self.assertLess(abs(l_hyb - l_b1), 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

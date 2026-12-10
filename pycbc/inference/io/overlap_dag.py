@@ -690,7 +690,9 @@ def cut_dag(
     l_ll, l_r2 = np.full(n_tot, -np.inf), np.full(n_tot, -np.inf)
     l_ll[last_idx], l_r2[last_idx] = last_vals, last_r2
     best_r2 = float(np.nanmax(l_r2))
-    cut_l = best_r2 - loglr_region - 1.5
+    r_leaf = float(dag.levels[-1]["match_threshold"])
+    om2_l = max(0.0, 1.0 - r_leaf * r_leaf)
+    cut_l = best_r2 - loglr_region - 1.5 - 0.5 * rho2_max * (om2_l + hm_a)
     cut_l = max(cut_l, last_med + 5.0) if best_r2 - last_med > 9.0 else cut_l
     passed = np.nonzero(l_r2 >= cut_l)[0]
     if not len(passed):

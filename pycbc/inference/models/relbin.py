@@ -1358,7 +1358,7 @@ class Relative(DistMarg, BaseGaussianNoise):
                 if kn is None:
                     return s2
                 zn = ab[cd][sl] @ re[kn]
-                return s2 + np.real(zn * np.conj(zn)) / dn
+                return np.maximum(s2, np.real(zn * np.conj(zn)).astype(float) / dn)
 
             gpk = glo + 4 * int(np.argmax(_p22(slice(glo, ghi + 1, 4))))
             z0, z1 = max(glo, gpk - 24), min(ghi + 1, gpk + 25)
@@ -1370,16 +1370,17 @@ class Relative(DistMarg, BaseGaussianNoise):
                 mp = ms[di][np.ix_(pk, pk)].astype(np.complex128)
                 reg = max(1e-4 * float(np.max(np.real(np.diag(mp)))), 1e-30)
                 y = np.linalg.solve(mp + reg * eye_pk, zm.T)
-                s_z = np.real(np.sum(zm.conj() * y.T, axis=1))
+                s_hm = np.real(np.sum(zm.conj() * y.T, axis=1)) - 2.0 * (npk - 1)
+                if float(np.max(s_hm)) > float(np.max(s22)) + 6.0:
+                    s_z = s_hm
             ip, ip2 = int(np.argmax(s_z)), int(np.argmax(s22))
             tp = self.t_rel_min + (z0 + ip) * self.dt_g
-            r2f = float(s_z[ip]) if hm else float(s22[ip2]) * (1.0 if al else 0.5)
-            r2 = max(r2f, 0.5)
+            r2 = max(float(s_z[ip]), 0.5)
             if 0 < ip < len(s_z) - 1:
                 ym, y0, yp = float(s_z[ip - 1]), float(s_z[ip]), float(s_z[ip + 1])
                 if (d2 := ym - 2.0 * y0 + yp) < -1e-12:
                     tp += max(-0.5, min(0.5, 0.5 * (ym - yp) / d2)) * self.dt_g
-                    r2 = max(r2, y0 - 0.125 * ((ym - yp) ** 2) / d2) if hm else r2
+                    r2 = max(r2, y0 - 0.125 * ((ym - yp) ** 2) / d2)
             stc = 0.005
             if 0 < ip2 < len(s22) - 1:
                 d2w = float(s22[ip2 - 1] - 2.0 * s22[ip2] + s22[ip2 + 1])

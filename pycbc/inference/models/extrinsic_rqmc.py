@@ -476,39 +476,66 @@ class JointExtrinsicMarginalizer:
         sc = min(0.25, max(0.005, 1.35 * math.hypot(s0, s1) / tmax))
         r2_tot = float(sum(r2pk.values()))
         sw_f = 0.14 if r2_tot < 250.0 else 0.06
-        sw, naz, daz = min(0.50, max(sw_f, 4.0 * sc)), 64, 2.0 * math.pi / 64.0
+        sw = min(0.50, max(sw_f, 4.0 * sc))
+        naz_c, sub = 64, 8
+        naz = naz_c * sub
+        daz_c, daz = 2.0 * math.pi / naz_c, 2.0 * math.pi / naz
         if sc_c := self._sky_hit(2, k, dt01, r2_tot):
             waz, caz, sel_nr = sc_c["waz"], sc_c["caz"], sc_c["sel_nr"]
         else:
-            azc, sr = (np.arange(naz) + 0.5) * daz, math.sqrt(1.0 - mus * mus)
-            az_v = np.cos(azc) * uv[:, None] + np.sin(azc) * vv[:, None]
-            nrng = mus * dh[:, None] + sr * az_v
-            wt_r, dte_r = self._wt(nrng)
-            if self.n_ifo >= 3:
-                ta = t_pk[d0] + ep[d0] - dte_r[d0]
-                t0_r, c1 = 0.5 * (ta + t_pk[d1] + ep[d1] - dte_r[d1]), np.ones((naz, 1))
-                td_r = {
-                    d: t_pk[d] * c1 if d in k else (t0_r + dte_r[d] - ep[d])[:, None]
-                    for d in self.ifos
-                }
-                zr3 = np.tile(self.rb.eval_z_at_times(st, td_r), (1, 2, 1, 1))
-            else:
-                zr = self.rb.eval_z_at_times(st, {d: [[t_pk[d]]] for d in self.ifos})
-                zr3 = np.broadcast_to(zr, (self.n_ifo, 2 * naz, 1, self.rb.n_streams))
-            th3, wt3 = np.repeat(np.arccos([-0.65, 0.65]), naz), np.tile(wt_r, (1, 2))
-            ant = 0.65 * logsumexp(
-                self._screen_marg(st, th3, wt3, zr3).reshape(2, naz), 0
+            sr, th_s = math.sqrt(1.0 - mus * mus), np.arccos([-0.65, 0.65])
+
+            def _score_az(az_arr):
+                az_v = np.cos(az_arr) * uv[:, None] + np.sin(az_arr) * vv[:, None]
+                nr_a = mus * dh[:, None] + sr * az_v
+                wt_r, dte_r = self._wt(nr_a)
+                n_a = len(az_arr)
+                if self.n_ifo >= 3:
+                    ta = t_pk[d0] + ep[d0] - dte_r[d0]
+                    t0_r, c1 = (
+                        0.5 * (ta + t_pk[d1] + ep[d1] - dte_r[d1]),
+                        np.ones((n_a, 1)),
+                    )
+                    td_r = {
+                        d: t_pk[d] * c1
+                        if d in k
+                        else (t0_r + dte_r[d] - ep[d])[:, None]
+                        for d in self.ifos
+                    }
+                    zr3 = np.tile(self.rb.eval_z_at_times(st, td_r), (1, 2, 1, 1))
+                else:
+                    zr = self.rb.eval_z_at_times(
+                        st, {d: [[t_pk[d]]] for d in self.ifos}
+                    )
+                    zr3 = np.broadcast_to(
+                        zr, (self.n_ifo, 2 * n_a, 1, self.rb.n_streams)
+                    )
+                ls = self._screen_marg(
+                    st, np.repeat(th_s, n_a), np.tile(wt_r, (1, 2)), zr3
+                )
+                return logsumexp(ls.reshape(2, n_a), 0) - math.log(2.0)
+
+            ant_c = _score_az((np.arange(naz_c) + 0.5) * daz_c)
+            top_c = np.argsort(ant_c)[-6:]
+            ref_bins = np.unique(
+                np.concatenate([(top_c - 1) % naz_c, top_c, (top_c + 1) % naz_c])
             )
-            ea = np.exp(np.clip(ant - float(np.max(ant)), -12.0, 0.0))
-            ea = 0.2 * np.roll(ea, -1) + 0.6 * ea + 0.2 * np.roll(ea, 1)
+            fine_idx = (ref_bins[:, None] * sub + np.arange(sub)[None, :]).ravel()
+            ant_f = np.repeat(ant_c, sub)
+            ant_f[fine_idx] = _score_az((fine_idx + 0.5) * daz)
+            beta = 0.75 if r2_tot > 120.0 else 0.65
+            ea = np.exp(np.clip(beta * (ant_f - float(np.max(ant_f))), -14.0, 0.0))
+            ea = 0.15 * np.roll(ea, -1) + 0.70 * ea + 0.15 * np.roll(ea, 1)
             waz, sel = (1.0 - wd) * (ea / np.sum(ea)) + wd / naz, []
             caz = np.cumsum(waz)
-            for idx in np.argsort(ant)[::-1]:
-                if all(min((idx - j) % naz, (j - idx) % naz) >= 6 for j in sel):
+            for idx in np.argsort(ant_f)[::-1]:
+                if all(min((idx - j) % naz, (j - idx) % naz) >= 4 * sub for j in sel):
                     sel.append(int(idx))
                     if len(sel) == 4:
                         break
-            sel_nr = nrng[:, sel]
+            sel_az = (np.asarray(sel, float) + 0.5) * daz
+            az_s = np.cos(sel_az) * uv[:, None] + np.sin(sel_az) * vv[:, None]
+            sel_nr = mus * dh[:, None] + sr * az_s
             if r2_tot >= 16.0 and (self._cond_active or self._warm_count >= 16):
                 ks2 = "kind k dt r2 waz caz sel_nr mixs".split()
                 c2 = (2, k, dt01, r2_tot, waz, caz, sel_nr, None)
@@ -689,6 +716,8 @@ class JointExtrinsicMarginalizer:
             return False
         if self.sky_mode == "b1":
             return True
+        if self.sky_mode == "hybrid" and self.rb.n_streams > 10:
+            return False
         if self.n_ifo < 3:
             return False
         order = sorted(self.ifos, key=lambda d: -r2pk[d])
@@ -705,7 +734,7 @@ class JointExtrinsicMarginalizer:
         dt = np.array([(tpk[d0] + ep[d0]) - (tpk[d] + ep[d]) for d in (d1, d2)])
         if float(np.linalg.norm(mpinv @ (-C_SI * dt))) > 0.99:
             return True
-        return 16.0 <= r2pk[d2] < 60.0
+        return 16.0 <= r2pk[d2] < 35.0
 
     def _fast_coh_score(self, st, th, wt, zb):
         cp, cn, q0, _, _ = self.rb.harmonics_from_z(st, th, wt, zb, True)
@@ -726,13 +755,21 @@ class JointExtrinsicMarginalizer:
             dt_g,
         )
         z_win = self.rb.eval_z_at_times(st, {d: t_grid - ep[d] for d in self.ifos})
+        kd, kn = self.rb._k_dom, self.rb._k_dom_n
         ms, pk = self.rb._ensure_m_stack(st), self.rb._pk_idx
-        r2, eye_pk = np.empty((self.n_ifo, len(t_grid))), np.eye(len(pk))
+        r2, eye_pk, npk = np.empty((self.n_ifo, len(t_grid))), np.eye(len(pk)), len(pk)
         for di in range(self.n_ifo):
+            zkd = z_win[di, :, kd]
+            s22 = np.real(zkd * zkd.conj()) / max(float(ms[di, kd, kd].real), 1e-30)
+            if kn is not None:
+                zkn = z_win[di, :, kn]
+                s2n = np.real(zkn * zkn.conj()) / max(float(ms[di, kn, kn].real), 1e-30)
+                s22 = np.maximum(s22, s2n)
             zm, mp = z_win[di][:, pk], ms[di][np.ix_(pk, pk)]
             reg = max(1e-4 * float(np.max(np.real(np.diag(mp)))), 1e-30) * eye_pk
             sol = np.linalg.solve(mp + reg, zm.T).T
-            r2[di] = np.maximum(np.real(np.sum(zm.conj() * sol, axis=1)), 0.0)
+            s_hm = np.real(np.sum(zm.conj() * sol, axis=1)) - 2.0 * max(0, npk - 1)
+            r2[di] = np.maximum(np.where(s_hm > s22 + 6.0, s_hm, s22), 0.0)
         wd, wd_t = max(self.defensive_frac, 0.06), 0.04
         tau_flo, tau_fhi = self.tc_min - 0.026, self.tc_max + 0.026
         sl0 = (t_grid >= max(tau_flo + dt_g, tp0_i - 0.014)) & (

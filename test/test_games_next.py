@@ -228,6 +228,31 @@ class TestGamesNext(unittest.TestCase):
                 hm_allowance=0.16,
             )
             self.assertTrue({0, 1} <= set(cut.halo_idx) and cut.n_eval_cut <= 24)
+            cut_0 = cut_dag(
+                d1,
+                lambda pd, _f: np.where(
+                    np.abs(pd["alpha"]) < 0.1,
+                    150.0,
+                    np.where(np.abs(pd["alpha"] - 5.0) < 0.1, 110.0, 0.0),
+                ),
+                loglr_region=1.0,
+                dag_cull=False,
+                neighbor_hops=0,
+                hm_allowance=0.0,
+            )
+            cut_hm = cut_dag(
+                d1,
+                lambda pd, _f: np.where(
+                    np.abs(pd["alpha"]) < 0.1,
+                    150.0,
+                    np.where(np.abs(pd["alpha"] - 5.0) < 0.1, 110.0, 0.0),
+                ),
+                loglr_region=1.0,
+                dag_cull=False,
+                neighbor_hops=0,
+                hm_allowance=0.20,
+            )
+            self.assertGreater(len(cut_hm.halo_idx), len(cut_0.halo_idx))
             vr = np.array([[0.0j, 1.0], [1.0 + 0j, 0.0]])
             t0 = np.zeros(2)
             got = _match_rows(vr[1:2], t0[:1], vr, t0, np.ones((2, 1)), 1.0, 2.0)
