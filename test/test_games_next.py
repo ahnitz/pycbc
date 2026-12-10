@@ -21,6 +21,7 @@ from pycbc.inference.io.overlap_dag import (
     build_overlap_dag,
     cut_dag,
     make_non_aliased_tier0_scorer,
+    resolve_params,
 )
 from pycbc.inference.models.base import BaseModel, SamplingTransforms
 from pycbc.inference.sampler import games_next as gn
@@ -28,6 +29,7 @@ from pycbc.inference.sampler.games6 import FactorizedProposal, LocalCovariancePr
 from pycbc.noise.gaussian import frequency_noise_from_psd
 from pycbc.psd.analytical import aLIGOZeroDetHighPower
 from pycbc.transforms import Mass1Mass2ToMchirpDelta as MM
+from pycbc.transforms import read_transforms_from_config
 from pycbc.types import FrequencySeries
 from pycbc.waveform import get_fd_waveform
 from pycbc.workflow import WorkflowConfigParser
@@ -393,9 +395,9 @@ class TestGamesNext(unittest.TestCase):
             smp_sp = gn.GamesNextSampler(
                 m_sp,
                 dag_file=dag_sp.save(f"{td}/sp.hdf"),
-                n_amis_samples=64,
+                n_amis_samples=96,
                 n_amis_rounds=2,
-                n_prod_samples=64,
+                n_prod_samples=128,
                 seed=13,
             )
             res_sp, cut_sp, _, lq_sp = smp_sp._seed_from_dag()
@@ -439,56 +441,40 @@ class TestGamesNext(unittest.TestCase):
         self.assertLess(abs(smp.log_evidence), 0.05)
         self.assertLess(smp._telemetry["pareto_k"], 0.5)
 
-    def test_anneal_tau_floor_defer_and_seed_mixture(self):
-        rng = np.random.default_rng(7)
-        ll = np.r_[np.zeros(950), np.full(50, 20.0)]
-        st0 = {"logw": ll - 2.0, "loglr": ll}
-        tau0 = gn._init_tau(st0, target=256.0)
-        self.assertGreaterEqual(tau0, 0.05)
-        lwt = gn._at_tau(st0, tau0)
-        wt = np.exp(lwt - float(np.max(lwt)))
-        wmean_ll = float(np.dot(wt, ll) / np.sum(wt))
-        self.assertGreaterEqual(wmean_ll, 10.0)
-        self.assertEqual(gn._init_tau({"logw": np.full(10, -np.inf)}, 5.0), 1.0)
-
-        pr = JointDistribution(
-            ["x", "y", "z_u"],
-            Uniform(x=(-5, 5)),
-            Uniform(y=(-5, 5)),
-            Uniform(z_u=(-1, 1)),
-        )
-        m = TwoModeBananaModel(["x", "y", "z_u"], prior=pr)
-        smp = gn.GamesNextSampler(m, seed=11)
-        box, m_col = smp._box_spec()
-        psd, _ = smp._sampling_prior_stats({})
-        x = np.column_stack(
-            [
-                rng.normal(1.8, 0.2, 400),
-                rng.normal(-0.5, 0.2, 400),
-                rng.uniform(-1.0, 1.0, 400),
-            ]
-        )
-        lw = np.zeros(400)
-        smp._fit_prop(
-            [{"x": x, "logw": lw, "loglr": lw, "tau": 0.5}], box, m_col, psd, tau=0.5
-        )
-        self.assertEqual(smp._last_defer, ["z_u"])
-
+    def test_pool_first_pi_map_reweight_and_defer_decide(self):
         from unittest.mock import patch
 
-        n_lf = 51
+        rng = np.random.default_rng(29)
+        n_lf = 10
+        xs = np.linspace(-4.5, 4.5, n_lf)
+        centers = np.column_stack([xs, np.zeros(n_lf)]).astype("f4")
         pts = np.vstack(
-            [np.full((n_lf - 1, 2), 10.0, "f4"), np.full((1, 2), 1.0, "f4")]
-        )
+            [
+                np.column_stack(
+                    [
+                        rng.uniform(xs[i] - 0.5, xs[i] + 0.5, 300),
+                        rng.uniform(-5.0, 5.0, 300),
+                    ]
+                )
+                for i in range(n_lf)
+            ]
+        ).astype("f4")
+        offs = np.arange(0, 300 * (n_lf + 1), 300, dtype="u8")
         l0 = {"f_low_eval": 20.0, "match_threshold": 0.7, "descent_radius": 0.7}
-        l0["params"] = pts[:1]
-        l1 = dict(
-            f_low_eval=20.0,
-            match_threshold=0.9,
-            descent_radius=0.9,
-            params=pts,
-            parents=np.zeros(n_lf, "u4"),
-            parent_offset=np.arange(n_lf + 1, dtype="u8"),
+        l0["params"] = centers[:1]
+        l1 = {
+            "f_low_eval": 20.0,
+            "match_threshold": 0.9,
+            "descent_radius": 0.9,
+            "params": centers,
+            "parents": np.zeros(n_lf, "u4"),
+            "parent_offset": np.arange(n_lf + 1, dtype="u8"),
+        }
+        map_ini = (
+            "[variable_params]\nx =\ny =\nz_unused =\n"
+            "[prior-x]\nname = uniform\nmin-x = -5\nmax-x = 5\n"
+            "[prior-y]\nname = uniform\nmin-y = -5\nmax-y = 5\n"
+            "[prior-z_unused]\nname = uniform\nmin-z_unused = 0\nmax-z_unused = 1\n"
         )
         dag = OverlapDAG(
             param_names=["x", "y"],
@@ -496,20 +482,21 @@ class TestGamesNext(unittest.TestCase):
             f_lower=20.0,
             f_high=500.0,
             levels=[l0, l1],
-            leaf_prior_mass=np.r_[np.full(n_lf - 1, 250.0), [1.0]],
+            leaf_prior_mass=np.full(n_lf, 1.0 / n_lf),
             leaf_neighbors=np.zeros(1, "u4"),
             leaf_neighbor_offset=np.zeros(n_lf + 1, "u8"),
             leaf_points=pts,
-            leaf_point_offset=np.arange(n_lf + 1, dtype="u8"),
+            leaf_point_offset=offs,
+            map_prior_ini=map_ini,
         )
         cut_mock = gn.odag.DAGCutResult(
             np.arange(n_lf, dtype="i8"),
-            np.r_[np.full(n_lf - 1, 2.0), [25.0]],
-            np.r_[np.full(n_lf - 1, 2.0), [25.0]],
+            np.zeros(n_lf),
+            np.zeros(n_lf),
             dag.leaf_prior_mass,
-            pts.astype(float),
+            centers.astype(float),
             np.broadcast_to(np.eye(2), (n_lf, 2, 2)),
-            pts,
+            centers,
             n_lf,
             n_lf,
             n_lf,
@@ -519,15 +506,252 @@ class TestGamesNext(unittest.TestCase):
             None,
             0.0,
         )
-        pr_xy = JointDistribution(["x", "y"], Uniform(x=(0, 12)), Uniform(y=(0, 12)))
-        m_xy = TwoModeBananaModel(["x", "y"], prior=pr_xy)
+        # Narrower shifted model prior [-4, 4]^2 x [-1, 1] inside [-5, 5]^2 map
+        pr = JointDistribution(
+            ["x", "y", "z_u"],
+            Uniform(x=(-4, 4)),
+            Uniform(y=(-4, 4)),
+            Uniform(z_u=(-1, 1)),
+        )
+
+        class _ShiftedModel(TwoModeBananaModel):
+            exact_logz = -math.log(64.0)
+
+        m = _ShiftedModel(["x", "y", "z_u"], prior=pr)
         with tempfile.TemporaryDirectory() as td:
-            smp_seed = gn.GamesNextSampler(
-                m_xy, dag_file=dag.save(f"{td}/mix.hdf"), n_amis_samples=200, seed=5
+            dfile = dag.save(f"{td}/map_rw.hdf")
+            smp = gn.GamesNextSampler(
+                m,
+                dag_file=dfile,
+                n_amis_rounds=4,
+                n_amis_samples=256,
+                n_prod_samples=1024,
+                n_scrambles=4,
+                gen_switch_ess=80.0,
+                seed=31,
             )
             with patch.object(gn.odag, "cut_dag", return_value=cut_mock):
-                res_s, _, _, _ = smp_seed._seed_from_dag()
-            self.assertGreater(int(np.count_nonzero(res_s[:, 0] < 2.0)), 100)
+                pool = smp._setup_dag_pool()
+                self.assertIsNotNone(pool.map_prior)
+                res, _, _, lp_v = pool.draw_round(pool.init_weights(), 400, rng)
+                # Edge points |x| > 4 must be rejected by lp_v before likelihood calls
+                self.assertTrue(np.any(~np.isfinite(lp_v[np.abs(res[:, 0]) > 4.0])))
+                smp.run()
+            self.assertLess(abs(smp.log_evidence - m.exact_logz), 0.12)
+            self.assertLess(smp._telemetry["pareto_k"], 0.5)
+            self.assertIn("z_u", json.loads(smp._telemetry["deferred_params"]))
+
+        # Test measured-efficiency _defer_decide: trial, keep on gain, revert+freeze
+        pr4 = JointDistribution(
+            ["x", "y", "w", "z_u"],
+            Uniform(x=(-4, 4)),
+            Uniform(y=(-4, 4)),
+            Uniform(w=(-4, 4)),
+            Uniform(z_u=(-1, 1)),
+        )
+        smp_d = gn.GamesNextSampler(
+            TwoModeBananaModel(["x", "y", "w", "z_u"], prior=pr4), seed=33
+        )
+        smp_d._dag_dep = {"x", "y", "w"}
+        smp_d._deferred, smp_d._defer_trial = set(), None
+        smp_d._defer_eff_before, smp_d._defer_frozen = None, False
+        cands = [[(0, "x")], [(1, "y")], [(2, "w")], [(3, "z_u")]]
+        load = np.array([0.8, 0.05, 0.7, 0.01])
+        d0 = smp_d._defer_decide(load, cands, [0.10, 0.09], pool_eff=0.30)
+        self.assertEqual(set(d0), {1, 3})
+        # Trial paid off (0.09 -> 0.15 > 1.1 * 0.09) -> keeps y
+        d1 = smp_d._defer_decide(load, cands, [0.10, 0.09, 0.15], pool_eff=0.30)
+        self.assertEqual(set(d1), {1, 3})
+        # Trial on x fails (0.08 -> 0.08 <= 1.1 * 0.08) -> reverts x and freezes
+        smp_d._deferred, smp_d._defer_trial = {3}, None
+        smp_d._defer_decide(
+            np.array([0.05, 0.8, 0.7, 0.01]), cands, [0.09, 0.08], 0.30
+        )
+        self.assertIn(0, smp_d._deferred)
+        d2 = smp_d._defer_decide(load, cands, [0.09, 0.08, 0.08], 0.30)
+        self.assertTrue(smp_d._defer_frozen and 0 not in d2)
+
+    def test_precessing_hm_2pol_leaf_rescorer(self):
+        cp, data, psds, inj = _bbh_cfg(with_st=False)
+        m = models.read_from_config(cp, data=data, psds=psds)
+        sc = make_non_aliased_tier0_scorer(m)
+        self.assertIsNotNone(getattr(sc, "leaf_rescore_fn", None))
+        lv_p = np.column_stack(
+            [np.linspace(26.0, 46.0, 150), np.linspace(22.0, 34.0, 150)]
+        ).astype("f4")
+        lv_p[0] = [inj["mass1"], inj["mass2"]]
+        l0 = {"f_low_eval": 30.0, "match_threshold": 0.7, "descent_radius": 0.7}
+        l0["params"] = lv_p[:1]
+        l1 = {
+            "f_low_eval": 30.0,
+            "match_threshold": 0.9,
+            "descent_radius": 0.9,
+            "params": lv_p,
+            "parents": np.zeros(150, "u4"),
+            "parent_offset": np.arange(151, dtype="u8"),
+        }
+        dag = OverlapDAG(
+            param_names=["mass1", "mass2"],
+            approximant="IMRPhenomXPHM",
+            f_lower=30.0,
+            f_high=480.0,
+            levels=[l0, l1],
+            leaf_prior_mass=np.full(150, 1.0 / 150.0),
+            leaf_neighbors=np.zeros(1, "u4"),
+            leaf_neighbor_offset=np.zeros(151, "u8"),
+        )
+        t0 = time.perf_counter()
+        cut = cut_dag(dag, sc, loglr_region=12.0, dag_cull=False, hm_allowance=0.36)
+        self.assertLess(time.perf_counter() - t0, 5.0)
+        cut_1pol = cut_dag(
+            dag,
+            lambda pd, fl: sc(pd, fl),
+            loglr_region=12.0,
+            dag_cull=False,
+            hm_allowance=0.36,
+            leaf_rescore_fn=None,
+        )
+        self.assertIn(0, cut.halo_idx)
+        self.assertLess(len(cut.halo_idx), len(cut_1pol.halo_idx))
+
+    def test_resolve_params_custom_transforms(self):
+        cp = WorkflowConfigParser()
+        cp.read_string(
+            "[waveform_transforms-mass1+mass2]\n"
+            "name = custom\n"
+            "inputs = mchirp, q\n"
+            "mass1 = mass1_from_mchirp_q(mchirp, q)\n"
+            "mass2 = mass2_from_mchirp_q(mchirp, q)\n"
+            "[waveform_transforms-spin1x+spin1y+spin1z]\n"
+            "name = custom\n"
+            "inputs = spin1_a, spin1_polar, spin1_azimuthal\n"
+            "spin1x = spin1_a * sin(spin1_polar) * cos(spin1_azimuthal)\n"
+            "spin1y = spin1_a * sin(spin1_polar) * sin(spin1_azimuthal)\n"
+            "spin1z = spin1_a * cos(spin1_polar)\n"
+        )
+        wtr = read_transforms_from_config(cp, "waveform_transforms")
+        pd = {
+            "mchirp": np.array([3.5]),
+            "q": np.array([4.0]),
+            "spin1_a": np.array([0.7]),
+            "spin1_polar": np.array([0.5]),
+            "spin1_azimuthal": np.array([0.3]),
+        }
+        res = resolve_params(pd, None, wtr)
+        self.assertGreater(float(res["mass1"][0]), float(res["mass2"][0]))
+        self.assertNotAlmostEqual(float(res["spin1z"][0]), 0.0, places=3)
+        self.assertNotAlmostEqual(float(res["spin1x"][0]), 0.0, places=3)
+        res_inv = resolve_params(
+            {"mass1": np.array([8.4]), "mass2": np.array([2.1])}, None, wtr
+        )
+        self.assertIn("mass1", res_inv)
+
+    def test_candb_gmm4_point_free_roundtrip_and_sampler(self):
+        from unittest.mock import patch
+
+        pr = JointDistribution(["x", "y"], Uniform(x=(-5, 5)), Uniform(y=(-5, 5)))
+        centers = np.column_stack(
+            [np.linspace(-4.2, 4.2, 8), np.zeros(8)]
+        ).astype("f4")
+        rng = np.random.default_rng(41)
+        gmm_w, gmm_mu, gmm_lt = (
+            np.zeros((8, 4), "f4"),
+            np.zeros((8, 4, 2), "f4"),
+            np.zeros((8, 4, 3), "f4"),
+        )
+        for i in range(8):
+            pts_i = np.column_stack(
+                [
+                    rng.uniform(centers[i, 0] - 0.7, centers[i, 0] + 0.7, 160),
+                    rng.uniform(-4.5, 4.5, 160),
+                ]
+            )
+            gmm_w[i], gmm_mu[i], gmm_lt[i] = gn.odag._fit_leaf_gmm(pts_i, 4, rng)
+        l0 = {"f_low_eval": 20.0, "match_threshold": 0.7, "descent_radius": 0.7}
+        l0["params"] = centers[:1]
+        l1 = {
+            "f_low_eval": 20.0,
+            "match_threshold": 0.9,
+            "descent_radius": 0.9,
+            "params": centers,
+            "parents": np.zeros(8, "u4"),
+            "parent_offset": np.arange(9, dtype="u8"),
+        }
+        dag = OverlapDAG(
+            param_names=["x", "y"],
+            approximant="None",
+            f_lower=20.0,
+            f_high=500.0,
+            levels=[l0, l1],
+            leaf_prior_mass=np.full(8, 1.0 / 8.0),
+            leaf_neighbors=np.zeros(1, "u4"),
+            leaf_neighbor_offset=np.zeros(9, "u8"),
+            leaf_gmm_w=gmm_w,
+            leaf_gmm_mu=gmm_mu,
+            leaf_gmm_L_tril=gmm_lt,
+        )
+        m = TwoModeBananaModel(["x", "y"], prior=pr)
+        cut_mock = gn.odag.DAGCutResult(
+            np.arange(8, dtype="i8"),
+            np.zeros(8),
+            np.zeros(8),
+            dag.leaf_prior_mass,
+            centers.astype(float),
+            np.broadcast_to(np.eye(2), (8, 2, 2)),
+            centers,
+            8,
+            8,
+            8,
+            8,
+            None,
+            None,
+            None,
+            0.0,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d1 = OverlapDAG.load(dag.save(f"{td}/gmm4.hdf"))
+            self.assertIsNotNone(d1.leaf_gmm_w)
+            self.assertFalse(d1.has_leaf_points)
+            dag_b = build_overlap_dag(
+                JointDistribution(
+                    ["mass1", "mass2"], Uniform(mass1=(25, 35)), Uniform(mass2=(15, 25))
+                ),
+                ["mass1", "mass2"],
+                "IMRPhenomXAS",
+                30.0,
+                480.0,
+                aLIGOZeroDetHighPower(2049, 0.25, 30.0),
+                [(30.0, 0.7, 12), (30.0, 0.85, 24)],
+                n_stream=120,
+                seed=7,
+                store_leaf_points=False,
+                gmm_components=4,
+            )
+            dag_b_rd = OverlapDAG.load(dag_b.save(f"{td}/gmm4_built.hdf"))
+            self.assertIsNotNone(dag_b_rd.leaf_gmm_w)
+            self.assertEqual(dag_b_rd.leaf_gmm_w.shape[1], 4)
+            self.assertFalse(dag_b_rd.has_leaf_points)
+            smp = gn.GamesNextSampler(
+                m,
+                dag_file=f"{td}/gmm4.hdf",
+                n_amis_rounds=4,
+                n_amis_samples=256,
+                n_prod_samples=1024,
+                n_scrambles=4,
+                gen_switch_ess=80.0,
+                seed=43,
+            )
+            with patch.object(gn.odag, "cut_dag", return_value=cut_mock):
+                pool = smp._setup_dag_pool()
+                self.assertTrue(pool.has_gmm)
+                _, _, (_, dlq), lpv = pool.draw_round(pool.init_weights(), 16384, rng)
+                ok = np.isfinite(lpv)
+                log_q = dlq[ok] - math.log(100.0)
+                log_int = float(logsumexp(-log_q) - math.log(16384) - math.log(100.0))
+                self.assertLess(abs(log_int), 0.05)
+                smp.run()
+            self.assertLess(abs(smp.log_evidence - m.exact_logz), 0.12)
+            self.assertLess(smp._telemetry["pareto_k"], 0.5)
 
 
 if __name__ == "__main__":

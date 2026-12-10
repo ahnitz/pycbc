@@ -26,7 +26,7 @@ DAGCutResult = namedtuple(
 )
 _OPT = (
     "leaf_mu leaf_L_tril leaf_point_offset leaf_total_counts leaf_map_mass "
-    "leaf_point_logp"
+    "leaf_point_logp leaf_gmm_w leaf_gmm_mu leaf_gmm_L_tril"
 ).split()
 _REQ = ("leaf_prior_mass", "leaf_neighbors", "leaf_neighbor_offset")
 _LVA = ("f_low_eval", "match_threshold", "descent_radius")
@@ -42,8 +42,14 @@ def resolve_params(part, samp_tr=None, wf_tr=None, defs=None, static_p=None):
     for _ in range(4):
         n0 = len(st)
         for t in ts:
-            ins = {str(x) for x in getattr(t, "_inputs", getattr(t, "inputs", ()))}
-            outs = {str(x) for x in getattr(t, "_outputs", getattr(t, "outputs", ()))}
+            ins = {
+                str(x)
+                for x in (getattr(t, "inputs", None) or getattr(t, "_inputs", ()))
+            }
+            outs = {
+                str(x)
+                for x in (getattr(t, "outputs", None) or getattr(t, "_outputs", ()))
+            }
             for s, d, rev in ((ins, outs, False), (outs, ins, True)):
                 if (
                     s
@@ -56,7 +62,7 @@ def resolve_params(part, samp_tr=None, wf_tr=None, defs=None, static_p=None):
                     try:
                         for k, v in fn(inp).items():
                             st.setdefault(str(k), np.asarray(v, float))
-                    except (KeyError, ValueError):
+                    except (KeyError, ValueError, NotImplementedError):
                         pass
         if len(st) == n0:
             break
@@ -245,10 +251,107 @@ def _match_rows(Vq, t0q, Vr, t0r, E, dw, thr, skip_self=False):
     return rows
 
 
+def _chol_local_floor(cov, fallback_diag=None):
+    """Cholesky with leaf-local eigenvalue flooring and jitter fallback."""
+    sym = 0.5 * (cov + cov.T)
+    if fallback_diag is not None:
+        sym = sym + np.diag(np.asarray(fallback_diag, float))
+    ev, vc = np.linalg.eigh(sym)
+    ev_fl = np.maximum(ev, 1e-12 * max(float(np.max(ev)), 1e-12))
+    spd = (vc * ev_fl[None, :]) @ vc.T
+    try:
+        return np.linalg.cholesky(spd)
+    except np.linalg.LinAlgError:
+        d = cov.shape[0]
+        jit = 1e-9 * max(float(np.max(ev)), 1e-12) * np.eye(d)
+        return np.linalg.cholesky(spd + jit)
+
+
+def _fit_leaf_gmm(pts_l, K, rng, gvar=None):
+    """Fit a K-component local Gaussian mixture to a leaf's routed points."""
+    X = np.asarray(pts_l, float)
+    n, d = X.shape
+    n_tril = (d * (d + 1)) // 2
+    ti = np.tril_indices(d)
+    w = np.zeros(K, "f4")
+    mu = np.zeros((K, d), "f4")
+    Lt = np.zeros((K, n_tril), "f4")
+    rank_def = n <= d + 1
+    fb = (
+        1e-4 * np.maximum(np.asarray(gvar, float), 1e-12)
+        if (rank_def and gvar is not None)
+        else (1e-4 * np.ones(d) if rank_def else None)
+    )
+    if n < 8 or K <= 1:
+        m0 = np.mean(X, axis=0) if n else np.zeros(d)
+        cov = np.atleast_2d(np.cov(X, rowvar=False)) if n >= 2 else np.zeros((d, d))
+        L0 = _chol_local_floor(cov, fallback_diag=fb)
+        w[0], mu[0], Lt[0] = 1.0, m0.astype("f4"), L0[ti].astype("f4")
+        return w, mu, Lt
+
+    k_eff = min(K, max(1, n // 8))
+    mu_l = np.mean(X, axis=0)
+    sd_l = np.maximum(np.std(X, axis=0), 1e-8)
+    Xs = (X - mu_l) / sd_l
+    C_leaf = np.atleast_2d(np.cov(Xs, rowvar=False)) + 1e-6 * np.eye(d)
+    if k_eff == 1:
+        L_p = _chol_local_floor(
+            np.atleast_2d(np.cov(X, rowvar=False)) * 1.04, fallback_diag=fb
+        )
+        w[0], mu[0], Lt[0] = 1.0, mu_l.astype("f4"), L_p[ti].astype("f4")
+        return w, mu, Lt
+
+    c_idx = [int(rng.integers(n))]
+    for _ in range(1, k_eff):
+        d2 = np.min(
+            np.sum((Xs[:, None, :] - Xs[c_idx][None, :, :]) ** 2, axis=-1), axis=1
+        )
+        s_d2 = float(np.sum(d2))
+        pr = d2 / s_d2 if s_d2 > 1e-30 else None
+        c_idx.append(int(rng.choice(n, p=pr)))
+    reg = 0.015 * C_leaf + 1e-6 * np.eye(d)
+    ak = np.full(k_eff, 1.0 / k_eff)
+    mk = Xs[c_idx].copy()
+    Ck = np.broadcast_to(0.5 * C_leaf + reg, (k_eff, d, d)).copy()
+    for _ in range(12):
+        log_p = np.empty((n, k_eff))
+        for c in range(k_eff):
+            Lc = _chol_local_floor(Ck[c] + 1e-8 * np.eye(d))
+            z = np.linalg.solve(Lc, (Xs - mk[c]).T).T
+            log_p[:, c] = (
+                math.log(max(float(ak[c]), 1e-12))
+                - 0.5 * (d * math.log(2.0 * math.pi) + np.sum(z * z, axis=1))
+                - float(np.sum(np.log(np.maximum(np.diag(Lc), 1e-30))))
+            )
+        m_lp = np.max(log_p, axis=1, keepdims=True)
+        lse = m_lp + np.log(np.sum(np.exp(log_p - m_lp), axis=1, keepdims=True))
+        resp = np.exp(log_p - lse)
+        nk = np.maximum(np.sum(resp, axis=0), 1e-6)
+        ak = nk / n
+        for c in range(k_eff):
+            if nk[c] < d + 2.0:
+                mk[c], Ck[c] = np.zeros(d), C_leaf + reg
+            else:
+                rc = resp[:, c : c + 1]
+                mk[c] = np.sum(rc * Xs, axis=0) / nk[c]
+                df = Xs - mk[c]
+                Ck[c] = ((df * rc).T @ df) / nk[c] + reg
+    ak = ak / max(float(np.sum(ak)), 1e-30)
+    w[:k_eff] = ak.astype("f4")
+    for c in range(k_eff):
+        mu[c] = (mu_l + mk[c] * sd_l).astype("f4")
+        C_phys = (Ck[c] * sd_l[:, None]) * sd_l[None, :] * 1.04
+        L_p = _chol_local_floor(C_phys)
+        Lt[c] = L_p[ti].astype("f4")
+    return w, mu, Lt
+
+
 def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
     """Build parameter-name-agnostic overlap_dag_v1 from prior + specs."""
     inc, seed = float(kw.get("bank_inclination", 0.0)), int(kw.get("seed", 0))
     n_st, st_pts = int(kw.get("n_stream", 100_000)), bool(kw.get("store_leaf_points"))
+    gmm_k = int(kw.get("gmm_components", 0 if st_pts else 4))
+    need_pts = st_pts or gmm_k > 1
     mx_p, rng = int(kw.get("max_points_per_leaf", 2000)), np.random.default_rng(seed)
     pnames, d_dag = list(pnames), len(pnames)
     n_pool = max(20_000, max(nc for _, _, nc in specs) * 2)
@@ -327,7 +430,7 @@ def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
         np.add.at(cnt, lids, 1)
         np.add.at(sx, lids, Xb)
         np.add.at(sxx, lids, Xb[:, :, None] * Xb[:, None, :])
-        if st_pts:
+        if need_pts:
             pb.append(Xb.astype("f4"))
             lb.append(lids)
     keep, remap = np.nonzero(cnt > 0)[0], np.full(nl_r, -1, "i8")
@@ -342,18 +445,33 @@ def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
     nbrs = _match_rows(V_lk, t0_lk, V_lk, t0_lk, E, dwn, max(0.6, llv[1] - 0.14), 1)
     ti, (nbr_f, nbr_o) = np.tril_indices(d_dag), _csr(nbrs)
     ci = sxx[keep] / ck[:, None, None] - mu[:, :, None] * mu[:, None, :]
-    ev, vc = np.linalg.eigh(0.5 * (ci + ci.swapaxes(1, 2)) + 1e-4 * np.diag(gvar))
-    L = np.linalg.cholesky((vc * np.maximum(ev, 1e-9)[:, None, :]) @ vc.swapaxes(1, 2))
-    lp_p = lp_o = lp_c = lp_m = None
-    if st_pts:
+    sym_c = 0.5 * (ci + ci.swapaxes(1, 2))
+    sym_c[ck <= d_dag + 1] += 1e-4 * np.diag(gvar)
+    ev, vc = np.linalg.eigh(sym_c)
+    ev_fl = np.maximum(ev, 1e-12 * np.maximum(ev[:, -1:], 1e-12))
+    L = np.linalg.cholesky((vc * ev_fl[:, None, :]) @ vc.swapaxes(1, 2))
+    lp_p = lp_o = lp_c = lp_m = gmm_w = gmm_mu = gmm_lt = None
+    if need_pts:
         ap, al = np.vstack(pb), remap[np.concatenate(lb)]
         ol = np.argsort(al, kind="mergesort")
-        ap, lp_c = ap[ol], np.bincount(al[ol], minlength=nl).astype("u8")
-        lp_m, ro = lp_c / float(len(ap)), np.r_[0, np.cumsum(lp_c)].astype("u8")
-        kc = np.minimum(lp_c, mx_p).astype("u8") if mx_p > 0 else lp_c
-        lp_o = np.r_[0, np.cumsum(kc)].astype("u8")
-        sel = [np.arange(int(ro[i]), int(ro[i] + kc[i])) for i in np.nonzero(kc)[0]]
-        lp_p = ap[np.concatenate(sel)] if sel else np.empty((0, d_dag), "f4")
+        ap, lp_c_mem = ap[ol], np.bincount(al[ol], minlength=nl).astype("u8")
+        ro = np.r_[0, np.cumsum(lp_c_mem)].astype("u8")
+        if gmm_k > 1:
+            n_tril = (d_dag * (d_dag + 1)) // 2
+            gmm_w = np.zeros((nl, gmm_k), "f4")
+            gmm_mu = np.zeros((nl, gmm_k, d_dag), "f4")
+            gmm_lt = np.zeros((nl, gmm_k, n_tril), "f4")
+            for li in range(nl):
+                gmm_w[li], gmm_mu[li], gmm_lt[li] = _fit_leaf_gmm(
+                    ap[int(ro[li]) : int(ro[li + 1])], gmm_k, rng, gvar=gvar
+                )
+        if st_pts:
+            lp_c = lp_c_mem
+            lp_m = lp_c / float(len(ap))
+            kc = np.minimum(lp_c, mx_p).astype("u8") if mx_p > 0 else lp_c
+            lp_o = np.r_[0, np.cumsum(kc)].astype("u8")
+            sel = [np.arange(int(ro[i]), int(ro[i] + kc[i])) for i in np.nonzero(kc)[0]]
+            lp_p = ap[np.concatenate(sel)] if sel else np.empty((0, d_dag), "f4")
     hlv = []
     for d, v in enumerate(levs):
         hd = dict(f_low_eval=float(v[0]), match_threshold=float(v[1]))
@@ -366,8 +484,8 @@ def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
     dk = (
         "param_names approximant f_lower f_high levels leaf_prior_mass leaf_neighbors "
         "leaf_neighbor_offset leaf_mu leaf_L_tril leaf_points leaf_point_offset "
-        "leaf_total_counts leaf_map_mass seed bank_inclination map_prior_ini "
-        "waveform_transforms_ini"
+        "leaf_total_counts leaf_map_mass leaf_gmm_w leaf_gmm_mu leaf_gmm_L_tril "
+        "seed bank_inclination map_prior_ini waveform_transforms_ini"
     ).split()
     dv = (
         pnames,
@@ -384,6 +502,9 @@ def build_overlap_dag(prior, pnames, approx, f_lo, f_hi, psd, specs, **kw):
         lp_o,
         lp_c,
         lp_m,
+        gmm_w,
+        gmm_mu,
+        gmm_lt,
         seed,
         inc,
         kw.get("map_prior_ini"),
@@ -571,6 +692,55 @@ def make_non_aliased_tier0_scorer(model, dag=None):
     )
     inc_def = 0.0 if zero_xy else float(getattr(dag, "bank_inclination", 0.0) or 0.0)
 
+    def _band_r2(Hp, Hc=None):
+        n = len(Hp)
+        zp = np.zeros((n, len(ifos), len(t_grid)), complex)
+        sp2 = np.zeros((n, len(ifos)))
+        if Hc is not None:
+            zc = np.zeros((n, len(ifos), len(t_grid)), complex)
+            sc2 = np.zeros((n, len(ifos)))
+            spc = np.zeros((n, len(ifos)), complex)
+        for sl, dw, wb, nf, iw, de, pm, pt, ft in bands:
+            hp_b = Hp[:, sl]
+            sp2 += (np.abs(hp_b) ** 2) @ wb.T
+            bp = (np.fft.ifft(hp_b[:, None, :] * dw[None], n=nf, axis=-1) * nf)[
+                :, :, iw
+            ] * de[None, None]
+            zp += (
+                bp[:, :, pt] * (1.0 - ft)[None, None]
+                + bp[:, :, pt + 1] * ft[None, None]
+            ) * pm[None, None]
+            if Hc is not None:
+                hc_b = Hc[:, sl]
+                sc2 += (np.abs(hc_b) ** 2) @ wb.T
+                spc += (hc_b * np.conj(hp_b)) @ wb.T
+                bc = (np.fft.ifft(hc_b[:, None, :] * dw[None], n=nf, axis=-1) * nf)[
+                    :, :, iw
+                ] * de[None, None]
+                zc += (
+                    bc[:, :, pt] * (1.0 - ft)[None, None]
+                    + bc[:, :, pt + 1] * ft[None, None]
+                ) * pm[None, None]
+        det_r2 = (np.abs(zp) ** 2) / np.maximum(sp2[:, :, None], 1e-30)
+        dof_ex = 0.0
+        if Hc is not None:
+            beta = spc / np.maximum(sp2, 1e-30)
+            z_orth = zc - beta[:, :, None] * zp
+            s_orth = sc2 - (np.abs(spc) ** 2) / np.maximum(sp2, 1e-30)
+            act = (s_orth / np.maximum(sc2, 1e-30)) > 1e-4
+            r2_c = np.where(
+                act[:, :, None],
+                (np.abs(z_orth) ** 2) / np.maximum(s_orth[:, :, None], 1e-30),
+                0.0,
+            )
+            det_r2 = det_r2 + r2_c
+            dof_ex = 2.0 * np.sum(act, axis=1)
+        r2 = np.max(
+            np.sum(maximum_filter1d(det_r2, size=cw, axis=2, mode="nearest"), axis=1),
+            axis=1,
+        )
+        return np.maximum(0.0, r2 - dof_ex)
+
     def _score(pd, _f):
         st = resolve_params(pd, s_tr, w_tr, static_p=stp)
         n, wfk = len(next(iter(st.values()))), [k for k in _WFK if k in st]
@@ -599,37 +769,50 @@ def make_non_aliased_tier0_scorer(model, dag=None):
                 )
             except (FailedWaveformError, RuntimeError, ValueError):
                 pass
-        zt, s2 = (
-            np.zeros((n, len(ifos), len(t_grid)), complex),
-            np.zeros((n, len(ifos))),
-        )
-        for sl, dw, wb, nf, iw, de, pm, pt, ft in bands:
-            hb = H[:, sl]
-            s2 += (np.abs(hb) ** 2) @ wb.T
-            bb = (np.fft.ifft(hb[:, None, :] * dw[None], n=nf, axis=-1) * nf)[
-                :, :, iw
-            ] * de[None, None]
-            zt += (
-                bb[:, :, pt] * (1.0 - ft)[None, None]
-                + bb[:, :, pt + 1] * ft[None, None]
-            ) * pm[None, None]
-        r2 = np.max(
-            np.sum(
-                maximum_filter1d(
-                    (np.abs(zt) ** 2) / np.maximum(s2[:, :, None], 1e-30),
-                    size=cw,
-                    axis=2,
-                    mode="nearest",
-                ),
-                axis=1,
-            ),
-            axis=1,
-        )
+        r2 = _band_r2(H)
         return (
             0.5 * r2 - 4.0 * np.log(np.maximum(np.sqrt(np.maximum(r2, 0.0)), 1.0)),
             r2,
             None,
         )
+
+    is_hm = getattr(model, "mode_decomposition", False) and (
+        getattr(model, "n_active_modes", 1) > 1
+        or not getattr(model, "is_aligned_single_stream", True)
+    )
+    if is_hm and src_app not in _aligned_apps:
+        drop_lam_2 = "lambda1" not in stp and src_app.startswith("IMRPhenomX")
+
+        def _score_2pol(pd, _f):
+            st = resolve_params(pd, s_tr, w_tr, static_p=stp)
+            n, wfk = len(next(iter(st.values()))), [k for k in _WFK if k in st]
+            Hp, Hc = np.zeros((n, len(fk)), complex), np.zeros((n, len(fk)), complex)
+            for i in range(n):
+                pi = {k: float(st[k][i]) for k in wfk}
+                pi.setdefault("inclination", math.pi / 3.0)
+                if drop_lam_2:
+                    pi.pop("lambda1", None)
+                    pi.pop("lambda2", None)
+                pi["f_ref"] = float(pi.get("f_ref", f_ref))
+                try:
+                    hp_i, hc_i = get_fd_waveform_sequence(
+                        approximant=src_app,
+                        coa_phase=0.0,
+                        distance=100.0,
+                        sample_points=fk,
+                        **pi,
+                    )
+                    Hp[i], Hc[i] = np.conj(hp_i.numpy()), np.conj(hc_i.numpy())
+                except (FailedWaveformError, RuntimeError, ValueError):
+                    pass
+            r2 = _band_r2(Hp, Hc)
+            return (
+                0.5 * r2 - 4.0 * np.log(np.maximum(np.sqrt(np.maximum(r2, 0.0)), 1.0)),
+                r2,
+                None,
+            )
+
+        _score.leaf_rescore_fn = _score_2pol
 
     return _score
 
@@ -642,17 +825,20 @@ def cut_dag(
     neighbor_hops=1,
     extra_ref=None,
     hm_allowance=None,
+    leaf_rescore_fn=None,
 ):
     """Hierarchical triangle-inequality descent + multi-hop halo expansion."""
     t0, alive, n_eval, rho2_max, sky = time.perf_counter(), None, 0, 0.0, None
+    if leaf_rescore_fn is None:
+        leaf_rescore_fn = getattr(eval_fn, "leaf_rescore_fn", None)
 
-    def _ev(d_lv, ids):
+    def _ev(d_lv, ids, fn=eval_fn):
         nonlocal n_eval
         lv = dag.levels[d_lv]
         pd = {nm: lv["params"][ids, j] for j, nm in enumerate(dag.param_names)}
         for k, v in (extra_ref or {}).items():
             pd.setdefault(k, np.full(len(ids), float(v)))
-        res = eval_fn(pd, float(lv["f_low_eval"]))
+        res = fn(pd, float(lv["f_low_eval"]))
         n_eval += len(ids)
         if isinstance(res, tuple):
             sd = res[2] if len(res) > 2 else None
@@ -693,21 +879,41 @@ def cut_dag(
     r_leaf = float(dag.levels[-1]["match_threshold"])
     om2_l = max(0.0, 1.0 - r_leaf * r_leaf)
     cut_l = best_r2 - loglr_region - 1.5 - 0.5 * rho2_max * (om2_l + hm_a)
-    cut_l = max(cut_l, last_med + 5.0) if best_r2 - last_med > 9.0 else cut_l
+    cut_l = max(cut_l, last_med + 4.5) if best_r2 - last_med > 7.5 else cut_l
     passed = np.nonzero(l_r2 >= cut_l)[0]
     if not len(passed):
         passed = np.array([int(last_idx[int(np.argmax(last_r2))])], "i8")
+    used_fn = eval_fn
+    if leaf_rescore_fn is not None and len(passed) > 40:
+        cand_p = passed[np.argsort(l_r2[passed])[::-1][: min(len(passed), 3000)]]
+        v2, r2_2, _ = _ev(dag.n_levels - 1, cand_p, fn=leaf_rescore_fn)
+        if np.any(np.isfinite(r2_2)):
+            l_ll[cand_p], l_r2[cand_p] = v2, r2_2
+            best_2, med_2 = float(np.nanmax(r2_2)), float(np.nanmedian(r2_2))
+            rho2_2 = max(rho2_max, 2.0 * max(0.0, best_2 - med_2))
+            hm_2 = min(hm_a, 0.10)
+            cut_2 = best_2 - loglr_region - 1.5 - 0.5 * rho2_2 * (om2_l + hm_2)
+            if best_2 - med_2 > 7.5:
+                cut_2 = max(cut_2, med_2 + 4.5)
+            kept = cand_p[r2_2 >= cut_2]
+            passed = kept if len(kept) else cand_p[[int(np.nanargmax(r2_2))]]
+            used_fn = leaf_rescore_fn
     halo, front = set(passed.tolist()), set(passed.tolist())
     nbrs, noff = dag.leaf_neighbors, dag.leaf_neighbor_offset
     for _ in range(int(neighbor_hops)):
         front = {nb for lid in front for nb in nbrs[noff[lid] : noff[lid + 1]]} - halo
         halo |= front
     halo_idx = np.array(sorted(halo), "i8")
-    miss = halo_idx[~np.isfinite(l_ll[halo_idx])]
+    miss = (
+        halo_idx[~np.isfinite(l_ll[halo_idx])]
+        if used_fn is eval_fn
+        else np.setdiff1d(halo_idx, cand_p, assume_unique=True)
+    )
     if len(miss):
-        l_ll[miss], l_r2[miss], _ = _ev(dag.n_levels - 1, miss)
+        l_ll[miss], l_r2[miss], _ = _ev(dag.n_levels - 1, miss, fn=used_fn)
     sr, sd, sp = sky if isinstance(sky, tuple) and len(sky) == 3 else (None, None, None)
-    mu = None if dag.leaf_mu is None else dag.leaf_mu[halo_idx]
+    lmu = getattr(dag, "leaf_mu", None)
+    mu = None if lmu is None else lmu[halo_idx]
     out = (
         halo_idx,
         l_ll[halo_idx],

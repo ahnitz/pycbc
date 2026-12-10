@@ -1,6 +1,7 @@
 # Copyright (C) 2026  Alex Nitz
 """Next-Gen GAMES sampler (OverlapDAG + LocalCovarianceProposal + 7D/3D RQMC)."""
 
+import io
 import json
 import logging
 import math
@@ -10,16 +11,24 @@ import numpy as np
 from scipy.special import logsumexp, ndtri
 from scipy.stats import qmc
 
+from pycbc.distributions import (
+    read_constraints_from_config,
+    read_distributions_from_config,
+    read_params_from_config,
+)
+from pycbc.distributions.joint import JointDistribution
 from pycbc.inference.io import overlap_dag as odag
 from pycbc.inference.io.dynesty import DynestyFile
 from pycbc.inference.models.tools import str_to_bool
-from pycbc.transforms import apply_transforms
+from pycbc.transforms import apply_transforms, read_transforms_from_config
+from pycbc.types.config import InterpolatingConfigParser
 from pycbc.waveform import FailedWaveformError
 
 from .base import BaseSampler, setup_output
 from .games6 import (
     FactorizedProposal,
     LocalCovarianceProposal,
+    OutOfSamplesError,
     _pieces_logpdf,
     _prior_pieces,
 )
@@ -68,51 +77,40 @@ def _at_tau(st, tau):
     return np.where(ok, lw - (1.0 - tau) * np.where(ok, ll, 0.0), -np.inf)
 
 
-def _init_tau(st0, target):
-    if _ess_lw(st0["logw"]) >= target:
+def _init_tau(st0, target, tol=0.10):
+    if target <= 0.0 or _ess_lw(st0["logw"]) >= target:
         return 1.0
-    taus = np.linspace(0.05, 1.0, 96)
+    taus = np.linspace(0.0, 1.0, 101)
     esss = np.array([_ess_lw(_at_tau(st0, float(t))) for t in taus])
     esss[~np.isfinite(esss)] = 0.0
-    ll = st0.get("loglr")
-    ok = np.isfinite(st0["logw"]) & np.isfinite(ll) if ll is not None else None
-    if ok is not None and np.any(ok):
-        ll_max, ll_med = float(np.max(ll[ok])), float(np.median(ll[ok]))
-        if ll_max - ll_med > 6.0:
-            ll_ok, thr = ll[ok], ll_med + 0.50 * (ll_max - ll_med)
-            valid = np.zeros(len(taus), bool)
-            for j, t in enumerate(taus):
-                lwt = _at_tau(st0, float(t))[ok]
-                if np.any(np.isfinite(lwt)):
-                    wt = np.exp(lwt - float(np.max(lwt)))
-                    m_ll = float(np.dot(wt, ll_ok) / max(float(wt.sum()), 1e-30))
-                    valid[j] = m_ll >= thr
-            valid[-1] = True
-            esss = np.where(valid, esss, 0.0)
     if len(hit := np.nonzero(esss >= target)[0]):
-        return max(0.05, float(taus[hit[-1]]))
+        return float(taus[hit[-1]])
     if (em := float(np.max(esss))) > 0.0:
-        near = np.nonzero(esss >= 0.95 * em)[0]
-        return max(0.05, float(taus[near[-1]]))
-    return 1.0
+        near = np.nonzero(esss >= (1.0 - tol) * em)[0]
+        return float(taus[near[-1]])
+    return 0.0
 
 
-def _step_tau(tau, tau_rounds, last_st):
+def _step_tau(tau, tau_rounds, last_st, anneal_ess=0.20, anneal_step=0.20, patience=4):
     if tau >= 1.0:
         return 1.0, 0
     tau_rounds += 1
     now = _ess_lw(_at_tau(last_st, tau))
     n_last = max(len(last_st["logw"]), 1)
     last_eff = now / n_last
-    gate = last_eff >= 0.20
-    if (not gate and tau_rounds < 2) or not np.isfinite(now) or now <= 0.0:
+    gate = last_eff >= anneal_ess
+    if (not gate and tau_rounds < patience) or not np.isfinite(now) or now <= 0.0:
         return tau, tau_rounds
     span = 1.0 - tau
     deltas = np.unique(
-        np.concatenate([np.geomspace(max(span * 1e-6, 1e-8), span, 80), [span]])
+        np.concatenate([np.geomspace(max(span * 1e-7, 1e-9), span, 80), [span]])
     )
-    floor = 0.25 * now
-    cap = min(1.0, max(tau * 2.5, 0.05)) if (not gate or now < 0.02 * n_last) else None
+    floor = anneal_step * now
+    cap = (
+        min(1.0, tau * 2.0)
+        if ((not gate or now < 0.02 * n_last) and tau > 0)
+        else None
+    )
     best = None
     for dt in deltas:
         t = min(1.0, float(tau + dt))
@@ -122,8 +120,6 @@ def _step_tau(tau, tau_rounds, last_st):
             best = t
     if best is not None:
         return best, 0
-    if tau_rounds >= 2:
-        return min(1.0, max(tau * 2.0, 0.05)), 0
     return tau, tau_rounds
 
 
@@ -195,10 +191,385 @@ def _wrap_prop(prop, mod_i, phis, sh, box_lo, m_col, rng):
     return sfn, lpdf
 
 
+def _load_dag_map_prior(dag_ini, param_names, sample_pt):
+    """Build analytic JointDistribution for DAG-mapped params from map_prior_ini."""
+    if not dag_ini:
+        return None
+    p_set = set(param_names)
+    ini_s = dag_ini if isinstance(dag_ini, str) else dag_ini.decode()
+    for with_constraints in (True, False):
+        try:
+            cp = InterpolatingConfigParser()
+            cp.read_file(io.StringIO(ini_s))
+            if not cp.has_section("variable_params"):
+                return None
+            for opt in list(cp.options("variable_params")):
+                if opt not in p_set:
+                    cp.remove_option("variable_params", opt)
+            for sec in list(cp.sections()):
+                if sec.startswith("prior-"):
+                    sp = {s.strip() for s in sec[6:].split("+")}
+                    if not (sp <= p_set):
+                        cp.remove_section(sec)
+                elif sec.startswith("waveform_transforms-"):
+                    ins = (
+                        {s.strip() for s in cp.get(sec, "inputs").split(",")}
+                        if cp.has_option(sec, "inputs")
+                        else set()
+                    )
+                    if not ins or not (ins <= p_set):
+                        cp.remove_section(sec)
+                elif not with_constraints and sec.startswith("constraint"):
+                    cp.remove_section(sec)
+            vargs, sargs = read_params_from_config(
+                cp,
+                prior_section="prior",
+                vargs_section="variable_params",
+                sargs_section="static_params",
+            )
+            if set(vargs) != p_set:
+                continue
+            wtr = (
+                read_transforms_from_config(cp, "waveform_transforms")
+                if any(cp.get_subsections("waveform_transforms"))
+                else None
+            )
+            cons = read_constraints_from_config(cp, transforms=wtr, static_args=sargs)
+            dists = read_distributions_from_config(cp, "prior")
+            mp = JointDistribution(vargs, *dists, constraints=cons)
+            val = float(mp(**sample_pt))
+            if np.isfinite(val):
+                return mp
+        except (KeyError, ValueError, TypeError, NameError, AttributeError):
+            continue
+    return None
+
+
+class _BaseLeafPool:
+    """Shared setup, extra-param filling, and pi_map/model prior ratio logic."""
+
+    def __init__(self, sampler, dag, cut, io_ms, exr, prd, dep):
+        self.sampler, self.model, self.dag, self.cut = sampler, sampler.model, dag, cut
+        self.io_ms, self.sp = io_ms, sampler.sampling_params
+        self.dep, self.prd = dep, prd
+        m = sampler.model
+        trs, trw, stp = m.sampling_transforms, m.waveform_transforms, m.static_params
+        self.trs, self.trw, self.stp = trs, trw, stp
+        p0 = {nm: float(cut.leaf_params[0, j]) for j, nm in enumerate(dag.param_names)}
+        self.map_prior = _load_dag_map_prior(
+            getattr(dag, "map_prior_ini", None), dag.param_names, p0
+        )
+        vset = set(m.variable_params)
+        self.extra_vars = sorted(vset - set(dag.param_names))
+        self.extra_pieces = (
+            _prior_pieces(m.prior_distribution, self.extra_vars)
+            if self.extra_vars
+            else None
+        )
+        if self.extra_vars and self.extra_pieces is None:
+            logging.getLogger(__name__).debug(
+                "DAG extra vars %s couple with mapped params; using full prior.",
+                self.extra_vars,
+            )
+
+    def init_weights(self):
+        ll = self.cut.leaf_ll
+        fin = np.isfinite(ll)
+        if not np.any(fin):
+            w = np.asarray(self.cut.leaf_mass, float)
+            return w / max(float(w.sum()), 1e-30)
+        ll_f = np.where(fin, ll, float(np.min(ll[fin])))
+        temper = max(1.0, float(np.max(ll_f) - np.min(ll_f)) / 4.0)
+        w = np.asarray(self.cut.leaf_mass, float) * np.exp(
+            (ll_f - float(np.max(ll_f))) / temper
+        )
+        return w / max(float(w.sum()), 1e-30)
+
+    def _fill_and_resolve(self, sub, rng):
+        n = len(sub)
+        dn = {nm: sub[:, j] for j, nm in enumerate(self.dag.param_names)}
+        ex_cols = {}
+        if self.extra_pieces:
+            for pd in self.extra_pieces:
+                rv = pd.rvs(n)
+                for q in pd.params:
+                    ex_cols[q] = np.asarray(rv[q], float)
+            dn.update(ex_cols)
+        elif self.extra_vars:
+            pr_r = self.model.prior_rvs(size=n)
+            for k in self.extra_vars:
+                if k in pr_r.dtype.names:
+                    ex_cols[k] = np.asarray(pr_r[k], float)
+            dn.update(ex_cols)
+        sd = odag.resolve_params(dn, self.trs, self.trw, static_p=self.stp)
+        if any(p not in sd for p in self.sp):
+            pr_r = self.model.prior_rvs(size=n)
+            pf = odag.resolve_params(
+                {k: pr_r[k] for k in pr_r.dtype.names},
+                self.trs,
+                self.trw,
+                None,
+                self.stp,
+            )
+        else:
+            pf = self.prd
+        res = np.column_stack(
+            [np.asarray(sd[p] if p in sd else pf[p][:n], float) for p in self.sp]
+        )
+        vp_cols = {}
+        for k in self.model.variable_params:
+            if k in sd:
+                vp_cols[k] = np.asarray(sd[k], float)
+            elif k in pf:
+                vp_cols[k] = np.asarray(pf[k][:n], float)
+        lp_model_var = np.broadcast_to(
+            np.asarray(self.model.prior_distribution(**vp_cols), float), (n,)
+        ).copy()
+        log_pi_ratio = np.zeros(n, float)
+        if self.map_prior is not None and (
+            not self.extra_vars or self.extra_pieces is not None
+        ):
+            dag_cols = {nm: dn[nm] for nm in self.dag.param_names}
+            lp_map = np.broadcast_to(
+                np.asarray(self.map_prior(**dag_cols), float), (n,)
+            )
+            lp_ex = (
+                _pieces_logpdf(self.extra_pieces, ex_cols)
+                if self.extra_pieces
+                else np.zeros(n, float)
+            )
+            ok = np.isfinite(lp_model_var) & np.isfinite(lp_map) & np.isfinite(lp_ex)
+            log_pi_ratio = np.where(ok, lp_model_var - lp_map - lp_ex, -np.inf)
+            lp_model_var = np.where(ok, lp_model_var, -np.inf)
+        return res, vp_cols, lp_model_var, log_pi_ratio
+
+
+class _LeafCSRPool(_BaseLeafPool):
+    """Exact Voronoi Leaf-CSR point cloud pool with systematic without-repl draws."""
+
+    has_points = True
+
+    def __init__(self, sampler, dag, cut, io_ms, exr, prd, dep, rng):
+        super().__init__(sampler, dag, cut, io_ms, exr, prd, dep)
+        self.pts, self.offs, _ = dag.read_leaf_points(cut.halo_idx, return_offsets=True)
+        self._rem = [
+            rng.permutation(np.arange(int(self.offs[i]), int(self.offs[i + 1])))
+            for i in range(len(cut.halo_idx))
+        ]
+        self.n_rounds, self.exhausted = 0, False
+
+    def remaining(self):
+        return np.array([len(r) for r in self._rem], dtype=int)
+
+    def seed_proposal_data(self, rng, max_points=200000):
+        cnt = np.array([len(r) for r in self._rem], dtype=int)
+        total = int(np.sum(cnt))
+        if total < 2:
+            return None
+        frac = min(1.0, max_points / max(total, 1))
+        xs, lws = [], []
+        ll = self.cut.leaf_ll
+        fin = np.isfinite(ll)
+        ll_s = np.where(fin, ll, float(np.min(ll[fin])) if np.any(fin) else 0.0)
+        temper = max(1.0, float(np.max(ll_s) - np.min(ll_s)) / 4.0)
+        for i, r in enumerate(self._rem):
+            if not len(r):
+                continue
+            take = max(1, int(len(r) * frac)) if frac < 1.0 else len(r)
+            sel = (
+                r[:take] if take == len(r) else rng.choice(r, size=take, replace=False)
+            )
+            xs.append(np.asarray(self.pts[sel], float))
+            w_adj = math.log(max(float(self.cut.leaf_mass[i]), 1e-300) / len(r))
+            lws.append(np.full(len(sel), float(ll_s[i]) / temper + w_adj))
+        if not xs:
+            return None
+        sub = np.vstack(xs)
+        res, _, lp_var, log_ratio = self._fill_and_resolve(sub, rng)
+        lw = np.concatenate(lws) + np.where(np.isfinite(lp_var), log_ratio, -np.inf)
+        ok = np.isfinite(lw) & np.all(np.isfinite(res), axis=1)
+        if np.count_nonzero(ok) < 2:
+            return None
+        return {"x": res[ok], "logw": lw[ok], "loglr": lw[ok], "ess": _ess_lw(lw[ok])}
+
+    def draw_round(self, bin_weight, budget, rng):
+        if self.exhausted:
+            raise OutOfSamplesError
+        bw = np.asarray(bin_weight, float)
+        bw /= max(float(bw.sum()), 1e-30)
+        expect = bw * int(budget)
+        edges = np.floor(np.cumsum(expect) + float(rng.random()))
+        drawcount = np.diff(np.r_[0.0, edges]).astype(int)
+        rem = self.remaining()
+        if (drawcount > rem).any() or not drawcount.sum():
+            if self.n_rounds > 0:
+                self.exhausted = True
+                raise OutOfSamplesError
+            picks = rng.choice(len(bw), size=int(budget), p=bw)
+            cnt_p = np.maximum(1, self.offs[1:] - self.offs[:-1])[picks]
+            sub = np.asarray(self.pts[self.offs[picks] + rng.integers(cnt_p)], float)
+            dlq_rel = np.log(np.maximum(bw[picks], 1e-300)) - np.log(
+                np.maximum(self.cut.leaf_mass[picks], 1e-300)
+            )
+            self.exhausted = True
+        else:
+            idxs, bid_parts = [], []
+            for i in np.nonzero(drawcount)[0]:
+                c = int(drawcount[i])
+                idxs.append(self._rem[i][:c])
+                self._rem[i] = self._rem[i][c:]
+                bid_parts.append(np.full(c, i, dtype=int))
+            picks = np.concatenate(bid_parts)
+            sub = np.asarray(self.pts[np.concatenate(idxs)], float)
+            dlq_rel = np.log(np.maximum(bw[picks], 1e-300)) - np.log(
+                np.maximum(self.cut.leaf_mass[picks], 1e-300)
+            )
+        self.n_rounds += 1
+        res, _, lp_var, log_ratio = self._fill_and_resolve(sub, rng)
+        return res, picks, ("rel", dlq_rel - log_ratio), lp_var
+
+
+class _PointFreeLeafPool(_BaseLeafPool):
+    """Point-free GMM / Gaussian leaf pool with exact mixture logpdf."""
+
+    has_points = False
+
+    def __init__(self, sampler, dag, cut, io_ms, exr, prd, dep):
+        super().__init__(sampler, dag, cut, io_ms, exr, prd, dep)
+        self.d_dag = len(dag.param_names)
+        gw_all = getattr(dag, "leaf_gmm_w", None)
+        if gw_all is not None:
+            hi = cut.halo_idx
+            gw = np.asarray(gw_all[hi], float)
+            gmu = np.asarray(dag.leaf_gmm_mu[hi], float)
+            gLt = np.asarray(dag.leaf_gmm_L_tril[hi], float)
+            n_h, K = gw.shape
+            d, ti = self.d_dag, np.tril_indices(self.d_dag)
+            L_all = np.broadcast_to(np.eye(d), (n_h, K, d, d)).copy()
+            act = gw > 0.0
+            for l_i in range(n_h):
+                if not np.any(act[l_i]):
+                    act[l_i, 0], gw[l_i, 0] = True, 1.0
+                    gmu[l_i, 0] = (
+                        cut.leaf_params[l_i]
+                        if cut.leaf_mu is None
+                        else cut.leaf_mu[l_i]
+                    )
+                for c_i in np.nonzero(act[l_i])[0]:
+                    mat = np.zeros((d, d), float)
+                    mat[ti[0], ti[1]] = gLt[l_i, c_i]
+                    if np.all(np.abs(np.diagonal(mat)) > 1e-30):
+                        L_all[l_i, c_i] = mat
+            gw = np.where(act, gw, 0.0)
+            gw /= np.maximum(np.sum(gw, axis=1, keepdims=True), 1e-30)
+            al, ak = np.nonzero(act)
+            self.has_gmm = True
+            self._act_leaf = al
+            self._act_w = gw[al, ak]
+            self._act_mu = gmu[al, ak]
+            self._act_L = L_all[al, ak]
+            try:
+                self._act_inv = np.linalg.inv(self._act_L)
+            except np.linalg.LinAlgError:
+                self._act_inv = np.linalg.pinv(self._act_L)
+            dl = np.diagonal(self._act_L, axis1=1, axis2=2)
+            self._act_logdet = np.sum(np.log(np.maximum(np.abs(dl), 1e-30)), axis=1)
+        else:
+            self.has_gmm = False
+            self.mu_a = cut.leaf_params if cut.leaf_mu is None else cut.leaf_mu
+            try:
+                self.inv_l = np.linalg.inv(cut.leaf_L)
+            except np.linalg.LinAlgError:
+                self.inv_l = np.linalg.pinv(cut.leaf_L)
+            diag_l = np.diagonal(cut.leaf_L, axis1=1, axis2=2)
+            self.log_det = np.sum(np.log(np.maximum(np.abs(diag_l), 1e-30)), axis=1)
+
+    def seed_proposal_data(self, rng, max_points=200000):
+        return None
+
+    def draw_round(self, bin_weight, budget, rng):
+        bw = np.asarray(bin_weight, float)
+        bw /= max(float(bw.sum()), 1e-30)
+        n_d = int(budget)
+        if self.has_gmm:
+            pw = bw[self._act_leaf] * self._act_w
+            pw /= max(float(pw.sum()), 1e-30)
+            a_idx = rng.choice(len(pw), size=n_d, p=pw)
+            picks = self._act_leaf[a_idx]
+            eps = rng.standard_normal((n_d, self.d_dag))
+            sub = self._act_mu[a_idx] + np.einsum("ki,kji->kj", eps, self._act_L[a_idx])
+            log_pw = np.log(np.maximum(pw, 1e-300))
+            c0_cst = 0.5 * self.d_dag * math.log(2.0 * math.pi)
+            chunk = max(1, min(n_d, 16384 // max(1, len(pw))))
+            log_q_dag = np.empty(n_d, float)
+            for s0 in range(0, n_d, chunk):
+                s1 = min(n_d, s0 + chunk)
+                diff = sub[s0:s1, None, :] - self._act_mu[None, :, :]
+                z = np.einsum("aij,naj->nai", self._act_inv, diff)
+                lc = (
+                    log_pw[None, :]
+                    - c0_cst
+                    - 0.5 * np.sum(z * z, axis=2)
+                    - self._act_logdet[None, :]
+                )
+                log_q_dag[s0:s1] = logsumexp(lc, axis=1)
+        else:
+            picks = rng.choice(len(bw), size=n_d, p=bw)
+            eps = rng.standard_normal((n_d, self.d_dag))
+            sub = self.mu_a[picks] + np.einsum(
+                "ki,kji->kj", eps, self.cut.leaf_L[picks]
+            )
+            diff = sub[:, None, :] - self.mu_a[None, :, :]
+            z = np.einsum("kij,nkj->nki", self.inv_l, diff)
+            lc = (
+                np.log(np.maximum(bw, 1e-300))[None, :]
+                - 0.5 * (self.d_dag * math.log(2.0 * math.pi) + np.sum(z * z, axis=2))
+                - self.log_det[None, :]
+            )
+            log_q_dag = logsumexp(lc, axis=1)
+        res, _, lp_var, _ = self._fill_and_resolve(sub, rng)
+        if set(self.dag.param_names) <= set(self.model.variable_params):
+            dn = {nm: sub[:, j] for j, nm in enumerate(self.dag.param_names)}
+            dag_pcs = [
+                pd
+                for pd in getattr(self.model.prior_distribution, "distributions", ())
+                if set(pd.params) <= (self.dep & set(dn))
+            ]
+            lp_dag = (
+                _pieces_logpdf(
+                    dag_pcs, {p: dn[p] for pd in dag_pcs for p in pd.params}
+                )
+                if dag_pcs
+                else np.zeros(n_d)
+            )
+            lq_spec = ("rel", log_q_dag - lp_dag)
+        else:
+            other_pcs = [
+                pd
+                for pd in getattr(self.model.prior_distribution, "distributions", ())
+                if not (set(pd.params) & self.dep)
+            ]
+            lp_other = (
+                _pieces_logpdf(
+                    other_pcs,
+                    {p: self.prd[p][:n_d] for pd in other_pcs for p in pd.params},
+                )
+                if other_pcs
+                else np.zeros(n_d)
+            )
+            lq_spec = ("abs", lp_other + log_q_dag)
+        return res, picks, lq_spec, lp_var
+
+
 class GamesNextSampler(BaseSampler):
     """Next-Gen GAMES sampler (OverlapDAG + LocalCovarianceProposal + 7D/3D RQMC)."""
 
     name, io = "games_next", DynestyFile
+    SEED_RANGE = 4.0
+    DEFER_RATIO = 2.0
+    DEFER_PATIENCE = 2
+    DEFER_MARGIN = 1.1
+    SWITCH_BACKOFF = 2.0
     _SPECS = json.loads(
         '{"nlive":256,"n_amis_rounds":4,"n_amis_samples":256,"n_prod_samples":2048,'
         '"n_scrambles":8,"df_student":6.0,"n_mix":6,"use_eim_roq":true,'
@@ -206,7 +577,10 @@ class GamesNextSampler(BaseSampler):
         '"seed":0,"dag_file":"","dag_cull":true,"loglr_region":20.0,'
         '"dag_neighbor_hops":1,"extrinsic_mode":"7d","k_ext":8,"target_ess":0.25,'
         '"extrinsic_rqmc_samples":64,"k_local":160,"max_centres":4000,'
-        '"bw_scale":1.45,"gen_defer":0.2,"target_ess_count":0}'
+        '"bw_scale":1.45,"gen_defer":0.2,"target_ess_count":0,'
+        '"gen_min_ess":100.0,"gen_switch_ess":800.0,"gen_switch_patience":2,'
+        '"gen_anneal":true,"gen_anneal_ess":0.20,"gen_anneal_step":0.20,'
+        '"gen_anneal_patience":2}'
     )
 
     def __init__(self, model, **kwargs):
@@ -221,6 +595,7 @@ class GamesNextSampler(BaseSampler):
         self._rng = np.random.default_rng(self.seed)
         self._samples, self._telemetry, self.log_evidence_err = {}, {}, np.nan
         self.log_evidence, self._n_likelihood_evals, self._last_vess = -np.inf, 0, 0.0
+        self._defer_blocked, self._defer_trial_mapped = set(), False
 
     samples, model_stats = property(lambda s: s._samples), property(lambda self: {})
     niterations = property(lambda self: len(self._samples.get("logwt", [])))
@@ -383,7 +758,7 @@ class GamesNextSampler(BaseSampler):
         if cal:
             m.build_eim_roq(cal, max_rank=self.max_rank, tol=1e-5)
 
-    def _seed_from_dag(self):
+    def _setup_dag_pool(self):
         m, sp, rng = self.model, self.sampling_params, self._rng
         dag, n_a = odag.OverlapDAG.load(self.dag_file), int(self.n_amis_samples)
         pr = m.prior_rvs(size=max(n_a, 256))
@@ -447,89 +822,125 @@ class GamesNextSampler(BaseSampler):
             exr,
             hm_allowance=hm_a,
         )
-        fin = np.isfinite(cut.leaf_ll)
-        if np.any(fin):
-            ml = float(np.max(cut.leaf_ll[fin]))
-            med = float(np.median(cut.leaf_ll[fin]))
-            span = max(ml - med, 1.0)
-            b_hi, b_lo = min(1.0, 14.0 / span), min(0.5, 4.0 / span)
-            ll_s = np.where(fin, cut.leaf_ll - ml, -np.inf)
-            w_hi = cut.leaf_mass * np.exp(b_hi * ll_s)
-            w_lo = cut.leaf_mass * np.exp(b_lo * ll_s)
-            p_hi = w_hi / max(float(w_hi.sum()), 1e-30)
-            p_lo = w_lo / max(float(w_lo.sum()), 1e-30)
-            wl_n = 0.60 * p_hi + 0.40 * p_lo
-            wl_n /= max(float(wl_n.sum()), 1e-30)
-        else:
-            wl_n = cut.leaf_mass / max(float(cut.leaf_mass.sum()), 1e-30)
-        picks = rng.choice(len(cut.halo_idx), size=n_a, p=wl_n)
         t0_io, io_ms = time.perf_counter(), 0.0
         if dag.has_leaf_points:
-            pts, offs, _ = dag.read_leaf_points(cut.halo_idx, return_offsets=True)
-            io_ms = 1e3 * (time.perf_counter() - t0_io)
-            cnt = np.maximum(1, offs[1:] - offs[:-1])[picks]
-            sub = np.asarray(pts[offs[picks] + rng.integers(cnt)], float)
-            dlq = np.log(np.maximum(wl_n[picks], 1e-300)) - np.log(
-                np.maximum(cut.leaf_mass[picks], 1e-300)
-            )
-            lq_spec = ("rel", dlq)
+            pool = _LeafCSRPool(self, dag, cut, 0.0, exr, prd, dep, rng)
+            pool.io_ms = 1e3 * (time.perf_counter() - t0_io)
         else:
-            mu_a = cut.leaf_params if cut.leaf_mu is None else cut.leaf_mu
-            eps = rng.standard_normal((n_a, len(dag.param_names)))
-            sub = mu_a[picks] + np.einsum("ki,kji->kj", eps, cut.leaf_L[picks])
-            d_dag = len(dag.param_names)
-            try:
-                inv_L = np.linalg.inv(cut.leaf_L)
-            except np.linalg.LinAlgError:
-                inv_L = np.linalg.pinv(cut.leaf_L)
-            diag_L = np.diagonal(cut.leaf_L, axis1=1, axis2=2)
-            log_det = np.sum(np.log(np.maximum(np.abs(diag_L), 1e-30)), axis=1)
-            diff = sub[:, None, :] - mu_a[None, :, :]
-            z = np.einsum("kij,nkj->nki", inv_L, diff)
-            lc = (
-                np.log(np.maximum(wl_n, 1e-300))[None, :]
-                - 0.5 * (d_dag * math.log(2.0 * math.pi) + np.sum(z * z, axis=2))
-                - log_det[None, :]
-            )
-            log_q_dag = logsumexp(lc, axis=1)
-        dn = {nm: sub[:, j] for j, nm in enumerate(dag.param_names)}
-        sd = odag.resolve_params(dn, trs, trw, static_p=stp)
-        if not dag.has_leaf_points:
-            if set(dag.param_names) <= set(m.variable_params):
-                dag_pcs = [
-                    pd
-                    for pd in getattr(m.prior_distribution, "distributions", ())
-                    if set(pd.params) <= (dep & set(sd))
-                ]
-                lp_dag = (
-                    _pieces_logpdf(
-                        dag_pcs, {p: sd[p] for pd in dag_pcs for p in pd.params}
-                    )
-                    if dag_pcs
-                    else np.zeros(n_a)
-                )
-                lq_spec = ("rel", log_q_dag - lp_dag)
-            else:
-                other_pcs = [
-                    pd
-                    for pd in getattr(m.prior_distribution, "distributions", ())
-                    if not (set(pd.params) & dep)
-                ]
-                lp_other = (
-                    _pieces_logpdf(
-                        other_pcs,
-                        {p: prd[p][:n_a] for pd in other_pcs for p in pd.params},
-                    )
-                    if other_pcs
-                    else np.zeros(n_a)
-                )
-                lq_spec = ("abs", lp_other + log_q_dag)
-        res = np.column_stack(
-            [np.asarray(sd[p] if p in sd else prd[p][:n_a], float) for p in sp]
-        )
-        return res, cut, io_ms, lq_spec
+            pool = _PointFreeLeafPool(self, dag, cut, io_ms, exr, prd, dep)
+        return pool
 
-    def _fit_prop(self, strata, box, m_col, prior_sd, tau=1.0, indep_u=None):
+    def _seed_from_dag(self):
+        pool = self._setup_dag_pool()
+        res, _, lq_spec, _ = pool.draw_round(
+            pool.init_weights(), int(self.n_amis_samples), self._rng
+        )
+        return res, pool.cut, pool.io_ms, lq_spec
+
+    def _defer_decide(self, load, cand_groups, gen_eff, pool_eff):
+        """Measured-efficiency deferral with trial protection on all deferrals."""
+        sp = self.sampling_params
+        if self._defer_trial is not None:
+            got = gen_eff[-1] if gen_eff else 0.0
+            base = self._defer_eff_before or 0.0
+            thresh = (
+                base * self.DEFER_MARGIN if self._defer_trial_mapped else base * 0.85
+            )
+            paid = got > thresh if self._defer_trial_mapped else got >= thresh
+            if not paid:
+                self._deferred -= self._defer_trial
+                self._defer_blocked.add(frozenset(self._defer_trial))
+                if self._defer_trial_mapped:
+                    self._defer_frozen = True
+            self._defer_trial = None
+            self._defer_trial_mapped = False
+            if not paid:
+                return sorted(self._deferred)
+
+        for g in cand_groups:
+            idxs = {i for i, _ in g}
+            if (
+                all(p not in self._dag_dep and load[i] < 0.05 for i, p in g)
+                and not (idxs <= self._deferred)
+                and frozenset(idxs) not in self._defer_blocked
+                and (len(sp) - len(self._deferred | idxs) >= 2)
+            ):
+                self._deferred |= idxs
+
+        unmapped_cand = [
+            g
+            for g in cand_groups
+            if all(
+                p not in self._dag_dep
+                and i not in self._deferred
+                and load[i] < self.gen_defer
+                for i, p in g
+            )
+            and frozenset(i for i, _ in g) not in self._defer_blocked
+            and (len(sp) - len(self._deferred) - len(g) >= 2)
+        ]
+        if unmapped_cand:
+            pick_g = min(unmapped_cand, key=lambda g: max(load[i] for i, _ in g))
+            self._deferred |= {i for i, _ in pick_g}
+            self._defer_trial = {i for i, _ in pick_g}
+            self._defer_trial_mapped = False
+            self._defer_eff_before = gen_eff[-1] if gen_eff else 0.0
+            return sorted(self._deferred)
+
+        if self._defer_frozen or pool_eff is None:
+            return sorted(self._deferred)
+        recent = gen_eff[-self.DEFER_PATIENCE :]
+        if (
+            len(recent) < self.DEFER_PATIENCE
+            or not all(e < pool_eff / self.DEFER_RATIO for e in recent)
+            or recent[-1] > recent[0]
+        ):
+            return sorted(self._deferred)
+
+        avail = [
+            g
+            for g in cand_groups
+            if all(i not in self._deferred and load[i] < self.gen_defer for i, _ in g)
+            and frozenset(i for i, _ in g) not in self._defer_blocked
+            and (len(sp) - len(self._deferred) - len(g) >= 2)
+        ]
+        if not avail:
+            return sorted(self._deferred)
+        pick_g = min(avail, key=lambda g: max(load[i] for i, _ in g))
+        self._deferred |= {i for i, _ in pick_g}
+        self._defer_trial = {i for i, _ in pick_g}
+        self._defer_trial_mapped = True
+        self._defer_eff_before = gen_eff[-1] if gen_eff else 0.0
+        return sorted(self._deferred)
+
+    def _eligible_defer_groups(self, indep_u):
+        sp, m = self.sampling_params, self.model
+        vset = set(m.variable_params)
+        seen, groups = set(), []
+        for dd in getattr(m.prior_distribution, "distributions", ()):
+            ps = [p for p in dd.params]
+            if set(ps) <= set(sp) and set(ps) <= vset:
+                groups.append([(sp.index(p), p) for p in ps])
+                seen.update(ps)
+        for p in indep_u:
+            if p in sp and p not in seen:
+                groups.append([(sp.index(p), p)])
+                seen.add(p)
+        return groups
+
+    def _fit_prop(
+        self,
+        strata,
+        box,
+        m_col,
+        prior_sd,
+        tau=1.0,
+        indep_u=None,
+        cand_groups=(),
+        gen_eff=(),
+        pool_eff=None,
+        decide_defer=True,
+    ):
         indep_u = indep_u or {}
         sp, m, rng, d = (
             self.sampling_params,
@@ -539,16 +950,12 @@ class GamesNextSampler(BaseSampler):
         )
         lo, hi, phis = box
         xs, ws = [], []
-        skip_low = tau >= 1.0 and sum(
-            float(s.get("ess", 0.0)) for s in strata if float(s.get("tau", 1.0)) >= 1.0
-        ) >= 150.0
         for s in strata:
             if not len(s["x"]):
                 continue
             lw_t = _at_tau(s, tau)
             ess_t = _ess_lw(lw_t)
-            low_t = skip_low and float(s.get("tau", 1.0)) < 1.0 and ess_t < 5.0
-            if ess_t <= 0.0 or low_t:
+            if ess_t <= 0.0:
                 continue
             ok_s = np.isfinite(lw_t)
             w_s = np.where(
@@ -559,36 +966,19 @@ class GamesNextSampler(BaseSampler):
             ws.append(w_s * (ess_t / max(float(w_s.sum()), 1e-30)))
             xs.append(s["x"])
         if not xs:
-            x_cat = np.vstack([s["x"] for s in strata if len(s["x"])])
-            w = np.full(len(x_cat), 1.0 / max(len(x_cat), 1), float)
-        else:
-            x_cat = np.vstack(xs)
-            w = np.concatenate(ws)
-            w /= max(float(w.sum()), 1e-30)
+            return None
+        x_cat = np.vstack(xs)
+        w = np.concatenate(ws)
+        w /= max(float(w.sum()), 1e-30)
         nz = int(np.count_nonzero(w > 0))
         if nz < 2:
-            w = np.full(len(x_cat), 1.0 / max(len(x_cat), 1), float)
-            nz = len(x_cat)
+            return None
         eff_w = _ess(w)
-        s_idx = np.argsort(w)[::-1]
-        cw_cum = np.cumsum(w[s_idx])
-        m_keep = int(np.searchsorted(cw_cum, 0.995)) + 1
-        n_eff_cap = max(max(32, 3 * d), int(round(2.5 * eff_w)))
-        m_keep = min(
-            len(x_cat),
-            nz,
-            n_eff_cap,
-            max(m_keep, min(len(x_cat), nz, max(32, 3 * d))),
-        )
-        if m_keep <= int(self.max_centres):
-            ord_i = s_idx[:m_keep]
+        n = min(int(self.max_centres), len(x_cat), nz)
+        if n < len(x_cat):
+            ord_i = rng.choice(len(x_cat), size=n, replace=False, p=w)
         else:
-            p_top = w[s_idx[:m_keep]]
-            p_top = p_top / max(float(p_top.sum()), 1e-30)
-            ord_i = rng.choice(
-                s_idx[:m_keep], size=int(self.max_centres), replace=False, p=p_top
-            )
-        n = len(ord_i)
+            ord_i = np.arange(len(x_cat))
         xw = x_cat.copy()
         if m_col is not None:
             xw[:, m_col] = np.abs(xw[:, m_col])
@@ -597,12 +987,13 @@ class GamesNextSampler(BaseSampler):
             xw[:, j] = (
                 ((xw[:, j] - sh[j] + math.pi) % (2.0 * math.pi)) + sh[j] - math.pi
             )
-        defer = []
+        defer = sorted(self._deferred)
         if (
-            tau >= 0.15
+            decide_defer
             and prior_sd is not None
             and self.gen_defer > 0
             and eff_w >= max(40.0, 3.0 * d)
+            and cand_groups
         ):
             scale = np.where(
                 prior_sd > 0, prior_sd, np.maximum(np.std(xw, axis=0), 1e-12)
@@ -613,32 +1004,10 @@ class GamesNextSampler(BaseSampler):
                 )
             except (np.linalg.LinAlgError, ValueError):
                 lam, vecs_e = np.ones(d), np.eye(d)
-            lam_cut = min(
-                0.8,
-                max(0.35, 0.85 * (1.0 - math.sqrt(min(0.8, d / max(eff_w, 1.0)))) ** 2),
-            )
-            informative = lam < lam_cut
+            informative = lam < 0.8
             if np.any(informative):
                 load = np.abs(vecs_e[:, informative]).max(axis=1)
-                vset = set(m.variable_params)
-                defer_thr = self.gen_defer if tau >= 1.0 else 0.75 * self.gen_defer
-                cand = {
-                    sp[j]
-                    for j in range(d)
-                    if prior_sd[j] > 0
-                    and load[j] < defer_thr
-                    and (sp[j] in vset or sp[j] in indep_u)
-                }
-                pcs = [
-                    pd
-                    for pd in getattr(m.prior_distribution, "distributions", ())
-                    if set(pd.params) <= cand
-                ]
-                v_dn_set = {q for pd in pcs for q in pd.params}
-                u_dn_set = {p for p in cand if p in indep_u}
-                cd = [i for i, p in enumerate(sp) if p in v_dn_set or p in u_dn_set]
-                if cd and d - len(cd) >= 2:
-                    defer = cd
+                defer = self._defer_decide(load, cand_groups, gen_eff, pool_eff)
         mod_i = [i for i in range(d) if i not in defer]
         slo, shi = lo[mod_i].copy(), hi[mod_i].copy()
         for k, j in enumerate(mod_i):
@@ -646,18 +1015,23 @@ class GamesNextSampler(BaseSampler):
                 slo[k], shi[k] = sh[j] - math.pi, sh[j] + math.pi
         sbox = (slo, shi) if np.any(np.isfinite(slo) | np.isfinite(shi)) else None
         kl = max(2, min(int(self.k_local), max(12, n // 4), n - 1)) if n > 2 else 2
-        pi = LocalCovarianceProposal(
-            xw[ord_i][:, mod_i],
-            rng,
-            k=kl,
-            scale=self.bw_scale,
-            weights=w[ord_i],
-            bounds=sbox,
-        )
+        try:
+            pi = LocalCovarianceProposal(
+                xw[ord_i][:, mod_i],
+                rng,
+                k=kl,
+                scale=self.bw_scale,
+                weights=w[ord_i],
+                bounds=sbox,
+            )
+        except np.linalg.LinAlgError:
+            return None
         if defer:
             dn = [sp[i] for i in defer]
-            pcs = _prior_pieces(m.prior_distribution, [p for p in dn if p in v_dn_set])
-            u_dn = [(i, p, *indep_u[p]) for i, p in enumerate(dn) if p in u_dn_set]
+            vset = set(m.variable_params)
+            v_dn = [p for p in dn if p in vset]
+            u_dn = [(i, p, *indep_u[p]) for i, p in enumerate(dn) if p in indep_u]
+            pcs = _prior_pieces(m.prior_distribution, v_dn) if v_dn else []
 
             def _draw_defer(sz):
                 drawn = {}
@@ -672,7 +1046,7 @@ class GamesNextSampler(BaseSampler):
             def _logpdf_defer(xd):
                 out = (
                     _pieces_logpdf(
-                        pcs, {p: xd[:, i] for i, p in enumerate(dn) if p in v_dn_set}
+                        pcs, {p: xd[:, i] for i, p in enumerate(dn) if p in v_dn}
                     )
                     if pcs
                     else np.zeros(len(xd), float)
@@ -743,140 +1117,306 @@ class GamesNextSampler(BaseSampler):
         }
         prior_sd, pr_sp = self._sampling_prior_stats(indep_u)
         self._last_defer = []
+        self._deferred = set()
+        self._defer_trial = None
+        self._defer_trial_mapped = False
+        self._defer_eff_before = None
+        self._defer_frozen = False
+        self._defer_blocked = set()
+        cand_groups = self._eligible_defer_groups(indep_u)
         (box, m_col), em = self._box_spec(pr_sp), getattr(m, "extrinsic_marg", None)
-        dag_cut_s, dag_io_ms, dag_n_leaves, lq_spec = 0.0, 0.0, 0, None
+
+        pool = None
+        dag_cut_s, dag_io_ms, dag_n_leaves = 0.0, 0.0, 0
         if self.dag_file:
-            iv, cut, dag_io_ms, lq_spec = self._seed_from_dag()
-            dag_cut_s, dag_n_leaves = float(cut.t_cut_s), int(len(cut.halo_idx))
+            pool = self._setup_dag_pool()
+            dag_cut_s = float(pool.cut.t_cut_s)
+            dag_io_ms = float(pool.io_ms)
+            dag_n_leaves = int(len(pool.cut.halo_idx))
+            self._dag_dep = set(pool.dep)
         else:
-            p_fa = m.prior_rvs(size=n_a)
-            iv = np.column_stack([np.asarray(p_fa[p], float) for p in sp])
-        if m_col is not None and not self.dag_file:
-            iv[:, m_col] *= rng.choice((-1.0, 1.0), len(iv))
-        fv = np.empty((0, d), float)
-        if (fp := getattr(m, "fid_params", None)) and not self.dag_file:
-            st_f = m.sampling_transforms
-            fd = st_f.apply(dict(fp), inverse=False) if st_f else dict(fp)
-            if len(vv := [float(fd[p]) for p in sp if p in fd]) == d:
-                m.update(**self._to_dict(vv))
-                fv = np.array([vv], float) if np.isfinite(m.logprior) else fv
-        iv0, strata, warm, prop = np.vstack([fv, iv])[:n_a], [], [], None
+            self._dag_dep = set()
+
         n_q = self.k_ext if use_3d else int(self.extrinsic_rqmc_samples)
         u_crn = (
             _sob(4 if use_3d else 5, n_q, self.seed + 31) if em is not None else None
         )
         thr_w = max(60.0, 4.0 * d)
 
-        def _eval_batch(xr, is_seed=False):
+        def _eval_batch(xr, lq_spec=None, prop=None, lp_var=None, picks=None):
+            n_tot = len(xr)
             pts = []
             for k, vec in enumerate(xr):
+                if lp_var is not None and not np.isfinite(lp_var[k]):
+                    continue
                 ll1, lp, _, _ = self._eval_point(
                     vec, use_3d=use_3d, u_ext=u_crn, use_eim=False
                 )
                 if np.isfinite(ll1) and np.isfinite(lp):
                     q0 = lp
-                    if is_seed and lq_spec is not None and k < len(lq_spec[1]):
+                    if lq_spec is not None:
                         kind, val = lq_spec
                         q0 = (lp + float(val[k])) if kind == "rel" else float(val[k])
-                    pts.append((vec, ll1, lp, q0 if is_seed else 0.0))
-            if is_seed and not pts:
-                pts = [(v, 0.0, 0.0, 0.0) for v in iv0[: min(len(iv0), max(8, d + 2))]]
+                    pk = int(picks[k]) if picks is not None else -1
+                    pts.append((vec, ll1, lp, q0 if prop is None else 0.0, pk))
             if not pts:
                 return None
             bx = np.array([p[0] for p in pts], float)
             bll = np.array([p[1] for p in pts], float)
             blp = np.array([p[2] for p in pts], float)
-            blq = np.array([p[3] for p in pts], float) if is_seed else prop[1](bx)
+            blq = np.array([p[3] for p in pts], float) if prop is None else prop[1](bx)
             ok = np.isfinite(blq)
             bx, bll, lw = bx[ok], bll[ok], (bll + blp - blq)[ok]
             if not len(bx):
                 return None
-            return {"x": bx, "logw": lw, "loglr": bll, "ess": _ess_lw(lw)}
+            out = {
+                "x": bx,
+                "logw": lw,
+                "loglr": bll,
+                "ess": _ess_lw(lw),
+                "n_draw": n_tot,
+            }
+            if picks is not None:
+                out["picks"] = np.array([p[4] for p in pts], int)[ok]
+            return out
 
-        if (st0 := _eval_batch(iv0, is_seed=True)) is not None:
-            st0["tau"] = 1.0
-            strata.append(st0)
-            tau = _init_tau(st0, target=min(256.0, 0.35 * n_a))
-            prop = self._fit_prop(
-                strata, box, m_col, prior_sd, tau=tau, indep_u=indep_u
-            )
-            log.info(
-                "AMIS seed n=%d ess=%.1f tau=%.3f defer=%s",
-                len(st0["x"]),
-                st0["ess"],
-                tau,
-                self._last_defer,
-            )
-        else:
-            tau = 1.0
-        tau_rounds, tau1_done, last_eff = 0, 0, 0.0
-        anneal_done, max_anneal = 0, 8
-        tau1_ess_sum, best_tau1_eff, no_gain = 0.0, 0.0, 0
-        min_tau1 = (
-            min(self.n_amis_rounds, 3)
-            if self.n_amis_rounds >= 3
-            else self.n_amis_rounds
-        )
-        max_tau1 = self.n_amis_rounds + (2 if self.n_amis_rounds >= 4 else 0)
-        r_idx = 0
-        ess_tgt = min(1500.0, 1.5 * n_a)
-        while (tau < 1.0 and anneal_done < max_anneal) or (
-            tau >= 1.0
-            and tau1_done < max_tau1
-            and not (
-                tau1_done >= min_tau1
-                and (
-                    (last_eff >= self.target_ess and tau1_ess_sum >= ess_tgt)
-                    or (no_gain >= 2 and last_eff >= 0.30)
-                )
-            )
-        ):
-            xr = iv0 if prop is None else prop[0](n_a)
-            if (st_r := _eval_batch(xr, is_seed=False)) is not None:
-                st_r["tau"] = float(tau)
-                strata.append(st_r)
-                last_eff = st_r["ess"] / max(len(xr), 1)
-                tau_eff = _ess_lw(_at_tau(st_r, tau)) / max(len(xr), 1)
-                if tau < 1.0:
-                    anneal_done += 1
-                    tau, tau_rounds = _step_tau(tau, tau_rounds, st_r)
-                    if tau < 1.0 and anneal_done >= max_anneal:
-                        tau = 1.0
-                else:
-                    tau1_done += 1
-                    tau1_ess_sum += st_r["ess"]
-                    if last_eff > best_tau1_eff + 0.015:
-                        best_tau1_eff, no_gain = last_eff, 0
-                    else:
-                        no_gain += 1
-                    if last_eff >= 0.10 and sum(s["ess"] for s in strata) >= thr_w:
-                        warm.append(st_r)
+        strata, pool_st, gen_st, warm = [], [], [], []
+        gen_eff, pool_eff = [], None
+        switched, pool_dead = False, (pool is None)
+        switch_at = float(self.gen_switch_ess)
+        switch_bad = 0
+        tau, tau_rounds, tau_logged = 1.0, 0, False
+        prop = None
+
+        if pool is not None:
+            weight = pool.init_weights()
+            seed_st = pool.seed_proposal_data(rng)
+            if seed_st is not None:
                 prop = self._fit_prop(
-                    strata, box, m_col, prior_sd, tau=tau, indep_u=indep_u
+                    [seed_st],
+                    box,
+                    m_col,
+                    prior_sd,
+                    tau=1.0,
+                    indep_u=indep_u,
+                    cand_groups=cand_groups,
+                    decide_defer=False,
                 )
-                log.info(
-                    "AMIS r=%d eff=%.3f tau_eff=%.3f ess=%.1f tau=%.3f defer=%s",
-                    r_idx,
-                    last_eff,
-                    tau_eff,
-                    st_r["ess"],
-                    tau,
-                    self._last_defer,
+        else:
+            p_fa = m.prior_rvs(size=n_a)
+            iv = np.column_stack([np.asarray(p_fa[p], float) for p in sp])
+            if m_col is not None:
+                iv[:, m_col] *= rng.choice((-1.0, 1.0), len(iv))
+            if fp := getattr(m, "fid_params", None):
+                st_f = m.sampling_transforms
+                fd = st_f.apply(dict(fp), inverse=False) if st_f else dict(fp)
+                if len(vv := [float(fd[p]) for p in sp if p in fd]) == d:
+                    m.update(**self._to_dict(vv))
+                    if np.isfinite(m.logprior):
+                        iv = np.vstack([vv, iv])[:n_a]
+            if (st0 := _eval_batch(iv)) is not None:
+                strata.append(st0)
+                pool_st.append(st0)
+                pool_eff = st0["ess"] / max(len(iv), 1)
+                if self.gen_anneal:
+                    tau = _init_tau(st0, target=min(256.0, 0.35 * n_a))
+                    tau_logged = True
+                prop = self._fit_prop(
+                    strata,
+                    box,
+                    m_col,
+                    prior_sd,
+                    tau=tau,
+                    indep_u=indep_u,
+                    cand_groups=cand_groups,
+                    gen_eff=gen_eff,
+                    pool_eff=pool_eff,
                 )
-            elif tau < 1.0:
-                anneal_done += 1
-                if anneal_done >= max_anneal:
-                    tau = 1.0
-                    if strata:
-                        prop = self._fit_prop(
-                            strata, box, m_col, prior_sd, tau=1.0, indep_u=indep_u
+            switched = True
+
+        max_rounds = (
+            self.n_amis_rounds + 6
+            if self.n_amis_rounds >= 2
+            else (self.n_amis_rounds + (1 if pool is not None else 0))
+        )
+        can_anneal = bool(self.gen_anneal) and self.n_amis_rounds >= 2
+        min_pool_switch = 1 if self.n_amis_rounds <= 2 else 3
+        last_eff, gen_rounds, pool_rounds = 0.0, 0, 0
+        ess_tgt = min(1500.0, 1.5 * n_a)
+        r_idx = 0
+        while r_idx < max_rounds or (
+            can_anneal and tau < 1.0 and r_idx < max_rounds + 6
+        ):
+            use_gen = pool_dead or switched
+            if not use_gen and pool is not None:
+                try:
+                    xr_p, picks_p, lq_p, lp_p = pool.draw_round(weight, n_a, rng)
+                    if (
+                        st_p := _eval_batch(
+                            xr_p, lq_spec=lq_p, lp_var=lp_p, picks=picks_p
                         )
-            else:
-                tau1_done += 1
+                    ) is not None:
+                        strata.append(st_p)
+                        pool_st.append(st_p)
+                        pool_rounds += 1
+                        pool_eff = st_p["ess"] / max(len(xr_p), 1)
+                        last_eff = pool_eff
+                        np.add.at(
+                            weight,
+                            st_p["picks"],
+                            np.exp(st_p["logw"] - float(logsumexp(st_p["logw"]))),
+                        )
+                        weight /= max(float(weight.sum()), 1e-30)
+                        log.info(
+                            "AMIS pool r=%d eff=%.3f ess=%.1f sum_ess=%.1f",
+                            r_idx,
+                            pool_eff,
+                            st_p["ess"],
+                            sum(s["ess"] for s in strata),
+                        )
+                    else:
+                        pool_dead = True
+                    if getattr(pool, "exhausted", False):
+                        pool_dead = True
+                except OutOfSamplesError:
+                    pool_dead = True
+                    use_gen = True
+                    log.info("Pool exhausted at r=%d; switching to kernel.", r_idx)
+
+            if use_gen and prop is not None:
+                if can_anneal and not tau_logged and pool_st:
+                    comb_p = {
+                        "logw": np.concatenate([s["logw"] for s in pool_st]),
+                        "loglr": np.concatenate([s["loglr"] for s in pool_st]),
+                    }
+                    tgt = min(
+                        float(self.gen_switch_ess),
+                        float(self.gen_min_ess),
+                        0.35 * len(comb_p["logw"]),
+                    )
+                    tau = _init_tau(comb_p, target=max(tgt, 8.0))
+                    tau_logged = True
+                    if tau < 1.0:
+                        prop = (
+                            self._fit_prop(
+                                strata,
+                                box,
+                                m_col,
+                                prior_sd,
+                                tau=tau,
+                                indep_u=indep_u,
+                                cand_groups=cand_groups,
+                                gen_eff=gen_eff,
+                                pool_eff=pool_eff,
+                            )
+                            or prop
+                        )
+                xr = prop[0](n_a)
+                if (st_g := _eval_batch(xr, prop=prop)) is not None:
+                    strata.append(st_g)
+                    gen_st.append(st_g)
+                    gen_rounds += 1
+                    last_eff = st_g["ess"] / max(len(xr), 1)
+                    gen_eff.append(last_eff)
+                    if tau < 1.0 and self.gen_anneal:
+                        tau, tau_rounds = _step_tau(
+                            tau,
+                            tau_rounds,
+                            st_g,
+                            self.gen_anneal_ess,
+                            self.gen_anneal_step,
+                            self.gen_anneal_patience,
+                        )
+                    elif last_eff >= 0.10 and sum(s["ess"] for s in strata) >= thr_w:
+                        warm.append(st_g)
+                    log.info(
+                        "AMIS gen r=%d eff=%.3f ess=%.1f tau=%.3f defer=%s",
+                        r_idx,
+                        last_eff,
+                        st_g["ess"],
+                        tau,
+                        self._last_defer,
+                    )
+                else:
+                    gen_rounds += 1
+
+            if strata:
+                new_p = self._fit_prop(
+                    strata,
+                    box,
+                    m_col,
+                    prior_sd,
+                    tau=tau,
+                    indep_u=indep_u,
+                    cand_groups=cand_groups,
+                    gen_eff=gen_eff,
+                    pool_eff=pool_eff,
+                )
+                if new_p is not None:
+                    prop = new_p
+
+            ess_tot = sum(s["ess"] for s in strata)
+            if not pool_dead and self.gen_switch_ess > 0:
+                if not switched:
+                    pe = pool_eff or 0.0
+                    low_pf = not getattr(pool, "has_points", True) and pe < 0.15
+                    low_pool_switch = (
+                        self.n_amis_rounds <= 2 and pool_rounds >= 1
+                    ) or (
+                        ess_tot >= 1.0
+                        and (
+                            (pool_rounds >= 1 and low_pf)
+                            or (pool_rounds >= min_pool_switch and pe < 0.05)
+                        )
+                    )
+                    if (ess_tot >= switch_at or low_pool_switch) and prop is not None:
+                        switched, switch_bad = True, 0
+                        log.info(
+                            "Switching to kernel at r=%d ESS=%.1f (pool_eff=%.3f)",
+                            r_idx,
+                            ess_tot,
+                            pool_eff or 0.0,
+                        )
+                elif pool_eff is not None and gen_eff:
+                    if gen_eff[-1] >= pool_eff:
+                        switch_bad = 0
+                    else:
+                        switch_bad += 1
+                        if switch_bad >= self.gen_switch_patience:
+                            switched, switch_bad = False, 0
+                            switch_at = ess_tot * self.SWITCH_BACKOFF
+                            log.info(
+                                "Kernel %.3f < pool %.3f; handing back until ESS=%.0f",
+                                gen_eff[-1],
+                                pool_eff,
+                                switch_at,
+                            )
+
             r_idx += 1
+            if (
+                r_idx >= self.n_amis_rounds
+                and (switched or pool_dead)
+                and tau >= 1.0
+                and gen_rounds >= 2
+                and last_eff >= self.target_ess
+                and ess_tot >= ess_tgt
+            ):
+                break
+
         if strata and tau < 1.0:
-            prop = self._fit_prop(
-                strata, box, m_col, prior_sd, tau=1.0, indep_u=indep_u
+            prop = (
+                self._fit_prop(
+                    strata,
+                    box,
+                    m_col,
+                    prior_sd,
+                    tau=1.0,
+                    indep_u=indep_u,
+                    cand_groups=cand_groups,
+                    gen_eff=gen_eff,
+                    pool_eff=pool_eff,
+                )
+                or prop
             )
         self._amis_info = {
             "dag_n_leaves": dag_n_leaves,
@@ -886,11 +1426,28 @@ class GamesNextSampler(BaseSampler):
             "deferred_params": json.dumps(list(self._last_defer)),
         }
         use_st = warm if sum(s["ess"] for s in warm) >= thr_w else strata
-        hx = np.vstack([s["x"] for s in use_st]) if use_st else iv0
+        hx = np.vstack([s["x"] for s in use_st]) if use_st else np.empty((0, d))
         hlw = (
-            np.concatenate([s["logw"] for s in use_st]) if use_st else np.zeros(len(hx))
+            np.concatenate([s["logw"] for s in use_st]) if use_st else np.zeros(0)
         )
         self._build_eim(hx, hlw, prop[0] if prop else None)
+        if prop is None:
+            p_fa = m.prior_rvs(size=n_a)
+            iv = np.column_stack([np.asarray(p_fa[p], float) for p in sp])
+
+            def _lp_fa(xx):
+                out = np.empty(len(xx), float)
+                for ii, v in enumerate(xx):
+                    m.update(**self._to_dict(v))
+                    out[ii] = float(m.logprior)
+                return out
+
+            prop = (
+                lambda sz, sd=None: iv[:sz]
+                if sz <= len(iv)
+                else iv[rng.integers(len(iv), size=sz)],
+                _lp_fa,
+            )
         return prop, use_3d, dag_cut_s, dag_io_ms
 
     def run(self):
