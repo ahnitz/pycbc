@@ -517,6 +517,28 @@ class JointExtrinsicMarginalizer:
 
             ant_c = _score_az((np.arange(naz_c) + 0.5) * daz_c)
             top_c = np.argsort(ant_c)[-6:]
+            if self.n_ifo >= 3:
+                az_512 = (np.arange(naz) + 0.5) * daz
+                az_v5 = np.cos(az_512) * uv[:, None] + np.sin(az_512) * vv[:, None]
+                _, dte_5 = self._wt(mus * dh[:, None] + sr * az_v5)
+                ta_5 = t_pk[d0] + ep[d0] - dte_5[d0]
+                t0_5 = 0.5 * (ta_5 + t_pk[d1] + ep[d1] - dte_5[d1])
+                d2 = order[2]
+                di2, kd, kn = self.ifos.index(d2), self.rb._k_dom, self.rb._k_dom_n
+                td2 = {
+                    d: (t0_5 + dte_5[d] - ep[d]) if d == d2 else np.full(naz, t_pk[d])
+                    for d in self.ifos
+                }
+                z_d2, ms = self.rb.eval_z_at_times(st, td2), self.rb._ensure_m_stack(st)
+                zkd = z_d2[di2, :, kd]
+                dn = max(float(ms[di2, kd, kd].real), 1e-30)
+                r2_d2 = np.real(zkd * zkd.conj()) / dn
+                if kn is not None:
+                    zkn = z_d2[di2, :, kn]
+                    dk_n = max(float(ms[di2, kn, kn].real), 1e-30)
+                    r2_d2 = np.maximum(r2_d2, np.real(zkn * zkn.conj()) / dk_n)
+                c_max_d2 = np.max(r2_d2.reshape(naz_c, sub), axis=1)
+                top_c = np.unique(np.r_[top_c, np.argsort(c_max_d2)[-6:]])
             ref_bins = np.unique(
                 np.concatenate([(top_c - 1) % naz_c, top_c, (top_c + 1) % naz_c])
             )
@@ -558,12 +580,22 @@ class JointExtrinsicMarginalizer:
         qp = (1.0 - wd) * qmu * (waz[ba] / daz) + wd / (4.0 * math.pi)
         return nh, np.log(np.maximum(qp, 1e-300)), sel_nr
 
-    def _scan_costh_mix(self, st, nh_pk, t_pk, wd):
-        np_s = 1 if nh_pk.ndim == 1 else nh_pk.shape[1]
+    def _scan_costh_mix(self, st, nh_pk, t_pk, wd, r2pk=None):
+        np_s, ep = 1 if nh_pk.ndim == 1 else nh_pk.shape[1], self.rb.data_epochs
         nh_a = nh_pk[:, None] if nh_pk.ndim == 1 else nh_pk
-        z1 = self.rb.eval_z_at_times(st, {d: np.array([[t_pk[d]]]) for d in self.ifos})
-        z15 = np.broadcast_to(z1, (self.n_ifo, 15 * np_s, 1, self.rb.n_streams))
-        wt_a = self._wt(nh_a)[0]
+        wt_a, dte_a = self._wt(nh_a)
+        use_sky_t = r2pk is not None and nh_pk.ndim == 2
+        if use_sky_t:
+            d0 = max(self.ifos, key=r2pk.__getitem__)
+            t0_a = t_pk[d0] + ep[d0] - dte_a[d0]
+            td_a = {d: (t0_a + dte_a[d] - ep[d])[:, None] for d in self.ifos}
+            z_a = self.rb.eval_z_at_times(st, td_a)
+            z15 = np.repeat(z_a, 15, axis=1)
+        else:
+            z_a = self.rb.eval_z_at_times(
+                st, {d: np.array([[t_pk[d]]]) for d in self.ifos}
+            )
+            z15 = np.broadcast_to(z_a, (self.n_ifo, 15 * np_s, 1, self.rb.n_streams))
         w15_a = np.repeat(wt_a, 15, 1)
         scr = self._screen_marg(st, np.tile(_TH_15, np_s), w15_a, z15).reshape(np_s, 15)
         mixs, dc = [], float(_CTH_15[1] - _CTH_15[0])
@@ -588,7 +620,8 @@ class JointExtrinsicMarginalizer:
                     c0 = float(ct_g[int(np.argmax(el_g))])
                     hw = d_g * (1 if nz == 9 else 2)
                     cz = np.linspace(max(-0.999, c0 - hw), min(0.999, c0 + hw), nz)
-                    zz = np.broadcast_to(z1, (self.n_ifo, nz, 1, self.rb.n_streams))
+                    zk = z_a[:, k : k + 1] if use_sky_t else z_a
+                    zz = np.broadcast_to(zk, (self.n_ifo, nz, 1, self.rb.n_streams))
                     w_z = np.repeat(wt_k, nz, 1)
                     el_g = self._screen_marg(st, np.arccos(cz), w_z, zz)
                     ct_g, d_g = cz, float(cz[1] - cz[0])
@@ -628,7 +661,7 @@ class JointExtrinsicMarginalizer:
             if fix_c is not None:
                 muc = fix_c
             ag, mix_cold = (u0, u1, order, tpk, st, r2p), None
-            if self.n_ifo >= 3 and r2p[order[2]] >= 16.0:
+            if self.n_ifo >= 3 and r2p[order[2]] >= 25.0:
                 a4 = (*ag, f_obs, r2_tot, muc, state)
                 nh, lq_sky, nh_pk, mix_cold = self._draw_sky_d3(*a4)
             elif self.n_ifo >= 2 and r2p[order[1]] >= 9.0:
@@ -665,7 +698,9 @@ class JointExtrinsicMarginalizer:
                     cth, lp_c = _mix_sample_logp(u2, *mx, cmin, cmax)
                 elif nh_pk.ndim == 2:
                     if not (sc_c and sc_c.get("kind") == 2 and sc_c.get("mixs")):
-                        mxs = self._scan_costh_mix(state, nh_pk, tpk, max(wd, 0.12))
+                        mxs = self._scan_costh_mix(
+                            state, nh_pk, tpk, max(wd, 0.12), r2pk=r2p
+                        )
                         pk = [np.array([m[i] for m in mxs], float) for i in range(3)]
                         v_m = (*pk, float(mxs[0][3]))
                         if sc_c and sc_c.get("kind") == 2:
@@ -703,7 +738,7 @@ class JointExtrinsicMarginalizer:
         num, den, si = np.zeros_like(tc0), np.zeros_like(tc0), np.zeros_like(tc0)
         for d in self.ifos:
             tcd = t_pk[d] + ep[d] - dte[d]
-            tl = max(0.0025, 5.0 * math.hypot(sig_t[d0], sig_t[d]))
+            tl = max(0.0008, 4.0 * math.hypot(sig_t[d0], sig_t[d]))
             g = 1.0 if d == d0 else np.exp(-0.5 * ((tcd - tc0) / tl) ** 2)
             s2 = max(sig_t[d] ** 2, 1e-12)
             wd = (r2pk[d] / s2) * g

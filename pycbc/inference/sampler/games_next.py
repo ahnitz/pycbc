@@ -420,7 +420,9 @@ class GamesNextSampler(BaseSampler):
             getattr(m, "n_active_modes", 1) > 1
             or not getattr(m, "is_aligned_single_stream", True)
         )
-        hm_a = 0.16 if is_hm else 0.04
+        hm_a = (
+            0.36 if getattr(m, "n_active_modes", 1) > 5 else (0.16 if is_hm else 0.04)
+        )
         cut = odag.cut_dag(
             dag,
             sc_fn or _fallback_sc,
